@@ -189,6 +189,37 @@ def _arity(fn):
     return sum(1 for p in ps if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty)
 
 
+class _Relaxed:
+    """relax_reference_value for the steppers that relax (ERK, SSPRK, IRK); _relax_core() is their C++
+    stepper, which keeps the running reference value."""
+
+    def _relax_core(self):
+        return self._rk if hasattr(self, "_rk") else self._core
+
+    @property
+    def relax_reference_value(self):
+        """The value of the entropy the relaxed steps aim at (relax_reference "initial" or a number):
+        eta(u) at the first relaxed step (or the number given), then increased by gamma times the
+        production of every step, so constant for a conserved entropy.  None before the first relaxed
+        step, without relaxation, and with relax_reference="previous".  Set it to a number to aim at
+        that value from the next step on, or to None to take eta(u) again at the next relaxed step
+        (for example after giving u a new initial state)."""
+        if self._relax is None or self._relax.reference == "previous":
+            return None
+        return self._relax_core().relax_reference
+
+    @relax_reference_value.setter
+    def relax_reference_value(self, value):
+        if self._relax is None or self._relax.reference == "previous":
+            raise ValueError(f"{type(self).__name__.lstrip('_')}: relax_reference_value needs relaxation with "
+                             "relax_reference='initial' (or a number)")
+        if value is not None:
+            value = float(value)
+            if not np.isfinite(value):
+                raise ValueError("relax_reference_value must be finite or None")
+        self._relax_core().relax_reference = value
+
+
 class _Rhs:
     """f(t, U) and f'(t, U) from a list of terms, or from a callable.
 
@@ -368,7 +399,7 @@ def _check_refresh(refresh):
     return refresh
 
 
-class IRK:
+class IRK(_Relaxed):
     """An implicit Runge-Kutta stepper for  M u' = f(t, u).
 
         irk = fd.IRK(M, rhs, dt, method="gauss", stages=2)
@@ -424,8 +455,9 @@ class IRK:
     relax, relax_solver, relax_tol, relax_maxiter, relax_time, relax_conserved, relax_reference:
       relaxation (RRK), as in ERK: the converged stages give u^{n+1} = u^n + gamma dt sum_i b_i K_i, with the entropy conserved
       or changed by exactly gamma dt sum_i b_i <eta'(U_i), K_i>, and t advanced by gamma dt.  With
-      relax_conserved=True a conserved entropy returns to its old value whatever the Newton tolerance
-      left in the stages.  Not with boundary data.  irk.gamma and irk.relax_info report the last step.
+      relax_conserved=True a conserved entropy returns to its reference value (the initial one by
+      default, relax_reference) whatever the Newton tolerance left in the stages.  Not with boundary
+      data.  irk.gamma and irk.relax_info report the last step, irk.relax_reference_value the reference.
 
     The stage equations  M K_i = F(t_n + c_i dt, u^n + dt sum_j a_ij K_j)  are solved together,
     their Jacobian  delta_ij M - dt a_ij F'(U_i)  assembled by fd.block into one banded matrix on
@@ -442,8 +474,7 @@ class IRK:
     def __init__(self, M, rhs, dt, method="gauss", stages=2, *, jacobian=None, unknown=None, time=None, t0=0.0,
                  left=None, right=None, dirichlet=None, newton="exact", tol=1e-12, rtol=0.0, xtol=1e-12, maxiter=20,
                  line_search=False, backend="Auto", refresh="auto", relax=None, relax_solver="auto", relax_tol=1e-14,
-                 relax_maxiter=20, relax_time="idt", relax_conserved=False,
-                 relax_reference=None):
+                 relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial"):
         from . import Matrix, Form, ProductSpace, Transfer
         from .forms import Function
         if dirichlet is not None:
@@ -516,16 +547,15 @@ class IRK:
             self._prolong = self.V.prolongate
         self._init_relax(relax, unknown, relax_solver, relax_tol, relax_maxiter, relax_time, relax_conserved, relax_reference)
 
-    def _init_relax(self, relax, unknown, solver, tol, maxiter, rtime, conserved, reference=None):
+    def _init_relax(self, relax, unknown, solver, tol, maxiter, rtime, conserved, reference):
         if relax is not None and self.lifted:
             raise ValueError("IRK: relaxation with boundary data is not supported (the entropy of u_g(t) + P c changes "
                              "with the data); relax a problem whose conditions are built into the space without data")
         self.relax, self.gamma, self.relax_info = relax, 1.0, None
         self._relax = None if relax is None else _Relax(relax, unknown, self.V, solver, tol, maxiter, rtime, conserved, "IRK",
                                                         reference)
-
-    relax_reference = property(lambda self: _get_reference(self), lambda self, value: _set_reference(self, value),
-                               doc="The value every relaxed step returns the entropy to (None: its value before the step).")
+        if self._relax is not None:
+            self._relax.attach(self._core)
 
     def _finish_relaxed(self, info):
         """The time after a relaxed step whose Newton iteration converged (raises when no gamma was found)."""
@@ -872,8 +902,7 @@ class _IRK2D(IRK):
     def __init__(self, M, rhs, dt, method="gauss", stages=2, *, jacobian=None, unknown=None, time=None, t0=0.0,
                  dirichlet=None, left=None, right=None, newton="simplified", tol=1e-12, rtol=0.0, xtol=1e-12, maxiter=20,
                  line_search=False, backend="Auto", refresh="auto", relax=None, relax_solver="auto", relax_tol=1e-14,
-                 relax_maxiter=20, relax_time="idt", relax_conserved=False,
-                 relax_reference=None):
+                 relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial"):
         from . import Form
         from .sparse import SparseMatrix
         from .forms import Function
@@ -1078,7 +1107,7 @@ _SSP = {(1, 1): "forward Euler", (2, 2): "Heun (SSPRK(2,2))", (3, 3): "Shu-Osher
 _SSP_CFL = {(1, 1): 1.0, (2, 2): 1.0, (3, 3): 1.0, (4, 3): 2.0, (10, 4): 6.0}
 
 
-class SSPRK:
+class SSPRK(_Relaxed):
     """An explicit strong-stability-preserving Runge-Kutta stepper for  M u' = f(t, u).
 
         lim = fd.TVBLimiter(V, M=50.0)                      # optional
@@ -1103,13 +1132,13 @@ class SSPRK:
     unknown: which Function of the Forms is the unknown, when they have more than one.
     backend: the solver backend for M (Auto measures it).
     relax, relax_solver, relax_tol, relax_maxiter, relax_time, relax_conserved, relax_reference:
-      relaxation (RRK), as in ERK, for order 2 or more and without a limiter (a limiter changes the step after its
-      stages).  rk.gamma and rk.relax_info report the last step."""
+      relaxation (RRK), as in ERK, for order 2 or more and without a limiter (a limiter changes the
+      step after its stages).  rk.gamma and rk.relax_info report the last step,
+      rk.relax_reference_value the reference value of the entropy."""
 
     def __init__(self, M, rhs, dt, order: int = 3, stages=None, *, limiter=None, unknown=None, time=None,
                  t0=0.0, backend="Auto", relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20,
-                 relax_time="idt", relax_conserved=False,
-                 relax_reference=None):
+                 relax_time="idt", relax_conserved=False, relax_reference="initial"):
         from . import Matrix, Form
         from .sparse import SparseMatrix
         if isinstance(M, Form):
@@ -1145,9 +1174,8 @@ class SSPRK:
         self.relax, self.gamma, self.relax_info = relax, 1.0, None
         self._relax = None if relax is None else _Relax(relax, unknown, self.V, relax_solver, relax_tol, relax_maxiter,
                                                         relax_time, relax_conserved, "SSPRK", relax_reference)
-
-    relax_reference = property(lambda self: _get_reference(self), lambda self, value: _set_reference(self, value),
-                               doc="The value every relaxed step returns the entropy to (None: its value before the step).")
+        if self._relax is not None:
+            self._relax.attach(self._core)
 
     @property
     def solver(self):
@@ -1271,40 +1299,43 @@ class _KrylovMass:
 _KRYLOV = ("cg", "gmres", "lgmres")
 
 
-def _get_reference(stepper):
-    return None if stepper._relax is None else stepper._relax.reference
-
-
-def _set_reference(stepper, value):
-    if stepper._relax is None:
-        if value is not None:
-            raise ValueError("relax_reference needs relax= (there is no entropy to return to it)")
-        return
-    stepper._relax.reference = value
-
-
 class _Relax:
     """The entropy and options of a relaxed step (RRK), shared by ERK, SSPRK and IRK.
 
     relax: a symmetric Matrix or SparseMatrix, or a constant rank-2 Form, E (eta = 1/2 u^T E u, applied
     in C++); a rank-0 Form in the unknown (its derivative by the complex step); a pair (eta, grad) of
     callables; or a callable eta alone, an entropy conserved by f.  E, eta, deta are what the C++
-    step_relaxed takes, options its (solver, tol, maxiter, conserved)."""
+    step_relaxed takes, options its (solver, tol, maxiter, conserved, reference).
 
-    def __init__(self, relax, unknown, V, solver, tol, maxiter, rtime, conserved, who, reference=None):
+    reference: "initial" (the C++ relaxation keeps a running reference value of the entropy, eta(u)
+    at the first relaxed step, and every step aims at it), "previous" (every step aims at eta(u_n)),
+    or a number, the reference value to start from (then as "initial")."""
+
+    def __init__(self, relax, unknown, V, solver, tol, maxiter, rtime, conserved, who, reference="initial"):
         from . import Matrix, Form
         from .sparse import SparseMatrix
         self.who = who
         solver = str(solver).lower()
         if solver not in ("auto", "newton", "secant", "brent"):
             raise ValueError(f"{who}: relax_solver must be 'auto', 'newton', 'secant' or 'brent', got {solver!r}")
+        self.start = None                                        # a given reference value
+        if isinstance(reference, str):
+            reference = reference.lower()
+            if reference not in ("initial", "previous"):
+                raise ValueError(f"{who}: relax_reference must be 'initial', 'previous' or a number, got {reference!r}")
+        elif isinstance(reference, (int, float, np.integer, np.floating)) and not isinstance(reference, bool):
+            if not np.isfinite(reference):
+                raise ValueError(f"{who}: relax_reference must be finite, got {reference!r}")
+            self.start, reference = float(reference), "initial"
+        else:
+            raise TypeError(f"{who}: relax_reference must be 'initial', 'previous' or a number, got {type(reference).__name__}")
+        self.reference = reference
         if rtime not in ("idt", "fixed"):
             raise ValueError(f"{who}: relax_time must be 'idt' or 'fixed', got {rtime!r}")
         if not (float(tol) > 0) or int(maxiter) < 1:
             raise ValueError(f"{who}: relax_tol must be > 0 and relax_maxiter >= 1")
         self.solver, self.tol, self.maxiter, self.time = solver, float(tol), int(maxiter), rtime
         self.conserved = bool(conserved)
-        self.reference = reference
         self.E = self.eta = self.deta = None
         n = V.dim if V is not None else None
         E = relax
@@ -1341,27 +1372,20 @@ class _Relax:
             raise TypeError(f"{who}: relax= must be a Matrix, SparseMatrix, Form, callable or (eta, grad), got {type(relax).__name__}")
 
     @property
-    def reference(self):
-        """The value every relaxed step returns the entropy to, or None for its value before the step."""
-        return self._reference
-
-    @reference.setter
-    def reference(self, value):
-        if value is not None:
-            value = float(value)
-            if not np.isfinite(value):
-                raise ValueError(f"{self.who}: relax_reference must be a finite number or None, got {value!r}")
-        self._reference = value
-
-    @property
     def options(self):
-        return (self.solver, self.tol, self.maxiter, self.conserved, np.nan if self._reference is None else self._reference)
+        return (self.solver, self.tol, self.maxiter, self.conserved, self.reference)
+
+    def attach(self, core):
+        """Give the C++ stepper core its starting reference value, when one was given."""
+        if self.start is not None:
+            core.relax_reference = self.start
 
     def accept(self, stepper, info):
         """Record the relaxation tuple of a step on the stepper (gamma, relax_info) and return its new
         time; raise when no gamma was found (u is then unchanged)."""
-        g, its, ok, used, res, prod, msg = info
-        stepper.relax_info = RelaxInfo(g, its, ok, used, res, prod, msg)
+        g, its, ok, used, res, prod, msg, target = info
+        stepper.relax_info = RelaxInfo(g, its, ok, used, res, prod, msg,
+                                       None if self.reference == "previous" or not ok else target)
         if not ok:
             if getattr(stepper, "time", None) is not None:
                 stepper.time.assign(stepper.t)
@@ -1371,7 +1395,7 @@ class _Relax:
         return stepper.t + (g * stepper.dt if self.time == "idt" else stepper.dt)
 
 
-class ERK:
+class ERK(_Relaxed):
     """An explicit Runge-Kutta stepper for non-stiff systems  M u' = f(t, u), the stage loop in C++.
 
         rk = fd.ERK(M, f, dt, "rk4")                        # the classical fourth-order method
@@ -1410,16 +1434,16 @@ class ERK:
       "secant" or "brent".  relax_tol (on gamma) and relax_maxiter bound the iteration.
     relax_time: "idt" (default, t += gamma dt, the order of the method kept) or "fixed" (t += dt,
       the relaxation as a projection, one order lower).
-    relax_conserved: True takes the entropy as conserved by f, so each step returns it to its old
-      value whatever error the stages carry (here the tolerance of a Krylov mass solve).  The
-      method needs order 2 or more (forward Euler cannot be relaxed).
-    relax_reference: a number eta_ref, usually eta(u_0), that takes the place of eta(u_n) in the
-      relaxation equation: gamma solves eta(u_n + gamma dt d) = eta_ref (+ gamma dt e when the
-      entropy is not conserved).  Every step then returns the entropy to the same value, so the
-      rounding of the entropy evaluations does not add up from step to step (without it each step
-      aims at the value after the step before, and a conserved entropy drifts by about one rounding
-      error per step).  u_n must already have an entropy close to eta_ref.  None (default):
-      eta(u_n).  Also an attribute, rk.relax_reference, that can be set or changed between steps.
+    relax_conserved: True takes the entropy as conserved by f, so each step returns it to its
+      reference value whatever error the stages carry (here the tolerance of a Krylov mass solve).
+      The method needs order 2 or more (forward Euler cannot be relaxed).
+    relax_reference: the value each step aims at.  "initial" (default): a running reference, eta(u)
+      at the first relaxed step and then increased by gamma * production at every step, so a
+      conserved entropy is brought back to its initial value at every step and the rounding errors
+      of the steps do not add up.  "previous": eta(u_n), the value at the start of the step, as in
+      the original method.  A number: the reference to start from instead of eta(u_0).
+      rk.relax_reference_value reads or sets the running value (None: take eta(u) again at the next
+      relaxed step, e.g. for a new initial state; steps with relax=False leave it alone).
 
     An explicit method is stable only for dt below a limit set by the fastest mode of M^{-1} f
     (a CFL condition for hyperbolic problems, dt ~ h^2 for diffusion).  For stiff problems use
@@ -1427,8 +1451,7 @@ class ERK:
 
     def __init__(self, M, rhs, dt, method="rk4", *, unknown=None, time=None, t0=0.0, backend="Auto",
                  solver_options=None, relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20,
-                 relax_time="idt", relax_conserved=False,
-                 relax_reference=None):
+                 relax_time="idt", relax_conserved=False, relax_reference="initial"):
         from . import _femd as _C
         from . import Matrix, Form
         from .sparse import SparseMatrix
@@ -1498,9 +1521,8 @@ class ERK:
         self.relax, self.gamma, self.relax_info = relax, 1.0, None
         self._relax = None if relax is None else _Relax(relax, unknown, self.V, relax_solver, relax_tol, relax_maxiter,
                                                         relax_time, relax_conserved, "ERK", relax_reference)
-
-    relax_reference = property(lambda self: _get_reference(self), lambda self, value: _set_reference(self, value),
-                               doc="The value every relaxed step returns the entropy to (None: its value before the step).")
+        if self._relax is not None:
+            self._relax.attach(self._rk)
 
     @property
     def solver(self):
@@ -1553,13 +1575,14 @@ class RelaxInfo:
     Brent).  converged: bool.  solver: "closed form", "newton", "secant" or "brent", the method
     that produced gamma.  residual: |r(gamma)|.  production: dt sum b_i <eta'(U_i), k_i>, so the
     entropy changed by gamma * production in the step (0 for a conserved entropy).  message: why
-    it failed, empty on success."""
+    it failed, empty on success.  target: the value of the entropy the step aimed at, the reference
+    value plus gamma * production (None with relax_reference="previous" or a failed step)."""
 
-    __slots__ = ("gamma", "iterations", "converged", "solver", "residual", "production", "message")
+    __slots__ = ("gamma", "iterations", "converged", "solver", "residual", "production", "message", "target")
 
-    def __init__(self, gamma, iterations, converged, solver, residual, production, message):
+    def __init__(self, gamma, iterations, converged, solver, residual, production, message, target=None):
         self.gamma, self.iterations, self.converged, self.solver = gamma, iterations, converged, solver
-        self.residual, self.production, self.message = residual, production, message
+        self.residual, self.production, self.message, self.target = residual, production, message, target
 
     def __repr__(self):
         st = "converged" if self.converged else f"FAILED: {self.message}"

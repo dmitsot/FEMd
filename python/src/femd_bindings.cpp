@@ -269,18 +269,31 @@ static Entropy make_entropy(nb::handle E, nb::handle eta, nb::handle deta, std::
 }
 
 static RelaxOptions make_relax_options(const std::string &solver, double tol, int maxiter, bool conserved,
-                                       double reference = std::numeric_limits<double>::quiet_NaN())
+                                       const std::string &reference)
 {
     RelaxOptions o;
-    o.solver = relax_solver(solver); o.tol = tol; o.maxiter = maxiter; o.conserved = conserved; o.reference = reference;
+    o.solver = relax_solver(solver); o.tol = tol; o.maxiter = maxiter; o.conserved = conserved;
+    o.reference = relax_reference(reference);
     return o;
 }
 
-// (gamma, iterations, converged, solver used, |r(gamma)|, dt e, message)
+// (gamma, iterations, converged, solver used, |r(gamma)|, dt e, message, target)
 static nb::tuple relax_tuple(const RelaxInfo &I)
 {
     return nb::make_tuple(I.gamma, I.iterations, I.converged, std::string(relax_solver_name(I.solver)), I.residual, I.production,
-                          I.message);
+                          I.message, I.target);
+}
+
+// The running reference value of the entropy of a stepper's relaxation (None before the first
+// relaxed step); setting None takes eta(u) again at the next relaxed step.
+static nb::object relax_reference_get(const Relaxation &R)
+{
+    const double v = R.reference();
+    return std::isfinite(v) ? nb::object(nb::float_(v)) : nb::none();
+}
+static void relax_reference_set(Relaxation &R, nb::handle v)
+{
+    R.set_reference(v.is_none() ? std::numeric_limits<double>::quiet_NaN() : nb::cast<double>(v));
 }
 
 void bind_2d(nb::module_ &m);     // femd_bindings_2d.cpp
@@ -866,7 +879,7 @@ NB_MODULE(_femd, m)
              "LinearSolver (the factored mass matrix, applied in C++) or a callable r -> M^{-1} r.")
         .def("step_relaxed",
              [](ExplicitRK &rk, Vec u, double t, double dt, nb::callable f, nb::handle Minv, nb::handle E, nb::handle eta,
-                nb::handle deta, const std::string &solver, double tol, int maxiter, bool conserved, double reference) {
+                nb::handle deta, const std::string &solver, double tol, int maxiter, bool conserved, const std::string &reference) {
                  const std::size_t n = u.shape(0);
                  KOp Mop = as_precon(Minv, n);
                  std::vector<double> uv(u.data(), u.data() + n), fb;
@@ -883,13 +896,18 @@ NB_MODULE(_femd, m)
                  return relax_tuple(I);
              },
              "u"_a, "t"_a, "dt"_a, "f"_a, "Minv"_a.none(), "E"_a.none(), "eta"_a.none(), "deta"_a.none(), "solver"_a = "auto",
-             "tol"_a = 1e-14, "maxiter"_a = 20, "conserved"_a = false, "reference"_a = std::numeric_limits<double>::quiet_NaN(),
+             "tol"_a = 1e-14, "maxiter"_a = 20, "conserved"_a = false, "reference"_a = "initial",
              "One relaxed step (RRK) in place: u <- u + gamma dt sum b_i k_i, gamma the root of eta(u + gamma dt d) = "
-             "eta(u) + gamma dt sum b_i <eta'(U_i), k_i> (that sum taken as 0 with conserved=True; reference, when not NaN, "
-             "takes the place of eta(u)).  The entropy: E (an "
+             "eta_ref + gamma dt sum b_i <eta'(U_i), k_i> (that sum taken as 0 with conserved=True).  eta_ref: with "
+             "reference='initial' the running reference value (relax_reference: eta(u) at the first relaxed step, then the "
+             "target of each step), with 'previous' eta(u).  The entropy: E (an "
              "AssembledMatrix, CSRMatrix or callable, symmetric: eta = 1/2 v.E v), or eta(v) with deta(v, w) = <eta'(v), w> "
              "(None: eta conserved).  solver: auto, newton, secant, brent.  u is left unchanged when no gamma is found.  "
-             "Returns (gamma, iterations, converged, solver used, |r(gamma)|, dt e, message).");
+             "Returns (gamma, iterations, converged, solver used, |r(gamma)|, dt e, message, target).")
+        .def_prop_rw("relax_reference", [](const ExplicitRK &rk) { return relax_reference_get(rk.relaxation()); },
+                     [](ExplicitRK &rk, nb::handle v) { relax_reference_set(rk.relaxation(), v); }, nb::arg("value").none(),
+                     "The running reference value of the entropy of step_relaxed (reference='initial'), None before the first "
+                     "relaxed step.  Set None to take eta(u) again at the next one.");
     // ---- compiled integrands ---------------------------------------------------------
     nb::class_<Integrand>(m, "Integrand",
             "The coefficient of a form as a short program over registers, evaluated at all quadrature points in C++ "
@@ -1037,7 +1055,7 @@ NB_MODULE(_femd, m)
                      "The Butcher weights b, in the order the stages are evaluated.")
         .def("step_relaxed",
              [](SSPRK &rk, Vec u, double t, double dt, nb::callable rate, nb::handle E, nb::handle eta, nb::handle deta,
-                const std::string &solver, double tol, int maxiter, bool conserved, double reference) {
+                const std::string &solver, double tol, int maxiter, bool conserved, const std::string &reference) {
                  const std::size_t n = u.shape(0);
                  std::vector<double> uv(u.data(), u.data() + n);
                  auto r = [&](double tt, const std::vector<double> &U, std::vector<double> &k) {
@@ -1052,9 +1070,12 @@ NB_MODULE(_femd, m)
                  return relax_tuple(I);
              },
              "u"_a, "t"_a, "dt"_a, "rate"_a, "E"_a.none(), "eta"_a.none(), "deta"_a.none(), "solver"_a = "auto", "tol"_a = 1e-14,
-             "maxiter"_a = 20, "conserved"_a = false, "reference"_a = std::numeric_limits<double>::quiet_NaN(),
+             "maxiter"_a = 20, "conserved"_a = false, "reference"_a = "initial",
              "One relaxed step (RRK) in place, no limiter; the entropy and options as in ExplicitRK.step_relaxed.  "
-             "Returns (gamma, iterations, converged, solver used, |r(gamma)|, dt e, message).");
+             "Returns (gamma, iterations, converged, solver used, |r(gamma)|, dt e, message, target).")
+        .def_prop_rw("relax_reference", [](const SSPRK &rk) { return relax_reference_get(rk.relaxation()); },
+                     [](SSPRK &rk, nb::handle v) { relax_reference_set(rk.relaxation(), v); }, nb::arg("value").none(),
+                     "The running reference value of the entropy, as in ExplicitRK.relax_reference.");
     // ---- implicit Runge-Kutta ------------------------------------------------------
     m.def("implicit_tableau", [](const std::string &name, int stages) {
               ImplicitTableau T = ImplicitTableau::named(name, stages);
@@ -1124,7 +1145,7 @@ NB_MODULE(_femd, m)
         .def("step_relaxed",
              [](ImplicitRK &rk, Vec u, double t, double dt, nb::callable f, nb::handle M, nb::callable solve, nb::handle k0,
                 nb::handle E, nb::handle eta, nb::handle deta, const std::string &solver, double tol, int maxiter, bool conserved,
-                double reference) {
+                const std::string &reference) {
                  const std::size_t n = u.shape(0);
                  KOp Mop = as_operator(M, n);
                  std::vector<double> uv(u.data(), u.data() + n);
@@ -1151,10 +1172,13 @@ NB_MODULE(_femd, m)
              },
              "u"_a, "t"_a, "dt"_a, "f"_a, "M"_a, "solve"_a, "k0"_a.none() = nb::none(), "E"_a.none() = nb::none(),
              "eta"_a.none() = nb::none(), "deta"_a.none() = nb::none(), "solver"_a = "auto", "tol"_a = 1e-14, "maxiter"_a = 20,
-             "conserved"_a = false, "reference"_a = std::numeric_limits<double>::quiet_NaN(),
+             "conserved"_a = false, "reference"_a = "initial",
              "step() followed by the relaxation (RRK) of the converged stages: u <- u + gamma dt sum b_i K_i.  u is changed "
              "only when Newton converges and gamma is found.  Returns the tuple of step() with the relaxation tuple "
-             "(gamma, iterations, converged, solver used, |r(gamma)|, dt e, message) appended.");
+             "(gamma, iterations, converged, solver used, |r(gamma)|, dt e, message, target) appended.")
+        .def_prop_rw("relax_reference", [](const ImplicitRK &rk) { return relax_reference_get(rk.relaxation()); },
+                     [](ImplicitRK &rk, nb::handle v) { relax_reference_set(rk.relaxation(), v); }, nb::arg("value").none(),
+                     "The running reference value of the entropy, as in ExplicitRK.relax_reference.");
     m.def("csnewton",
           [](nb::callable F, nb::handle M, DArr x0, int max_newton, double tol, double h, int restart,
              int gmres_max_iter, double gmres_tol, bool lgmres, int k_aug)

@@ -242,6 +242,12 @@ public:
         return rep;
     }
 
+    /// The relaxation of step_relaxed(), with its running reference value of the entropy
+    /// (reference(), set_reference(): see relaxation.hpp).
+    Relaxation &relaxation() { return relax_; }
+    const Relaxation &relaxation() const { return relax_; }
+
+
 private:
     Relaxation relax_;
     ImplicitTableau T_;

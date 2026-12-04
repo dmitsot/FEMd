@@ -5,13 +5,22 @@
 //  A step from u_n with stage values U_i and stage derivatives k_i becomes
 //
 //      u_{n+1} = u_n + gamma dt d,      d = sum_i b_i k_i,
-//      r(gamma) = eta(u_n + gamma dt d) - eta(u_n) - gamma dt e = 0,
+//      r(gamma) = eta(u_n + gamma dt d) - eta_ref - gamma dt e = 0,
 //      e = sum_i b_i <eta'(U_i), k_i>   (0 with RelaxOptions::conserved),
+//
+//  where eta_ref is the reference value of the entropy (RelaxOptions::reference):
+//    * RelaxReference::Initial (default): a running value kept by the Relaxation, eta(u) at its first
+//      step (or a value set with set_reference) and then eta_ref + gamma dt e after every step.  For a
+//      conserved entropy it stays at eta(u_0), so every step aims at the initial value and the
+//      rounding errors of the steps do not add up.
+//    * RelaxReference::Previous: eta_ref = eta(u_n), the value at the start of the step.
 //
 //  and is taken to t_n + gamma dt (the incremental direction technique, which keeps the order of
 //  the method).  gamma = 1 + O(dt^{p-1}).  The entropy is
 //    * quadratic, eta(v) = 1/2 <v, E v> with E symmetric: gamma in closed form,
-//          gamma = 2 (e - <u, E d>) / (dt <d, E d>);
+//          gamma = 2 (e - <u, E d>) / (dt <d, E d>)          when eta_ref = eta(u_n),
+//      and otherwise the root near it of the quadratic c + b gamma + a gamma^2, c = eta(u_n) - eta_ref,
+//      b = dt (<u, E d> - e), a = dt^2 <d, E d> / 2, taken in the form free of cancellation;
 //    * or general, eta(v) and, when known, the directional derivative deta(v, w) = <eta'(v), w>.
 //      Without deta the entropy must be conserved by f (e = 0), and the root is found
 //      without derivatives.
@@ -21,13 +30,8 @@
 //  known and the secant method otherwise, and falls back to Brent when that fails.
 //
 //  RelaxOptions::conserved takes e = 0 even when the derivative is known: the entropy then
-//  returns to eta(u_n) to rounding, whatever error the stages carry (a Newton tolerance in an
+//  returns to eta_ref to rounding, whatever error the stages carry (a Newton tolerance in an
 //  implicit method, a Krylov tolerance in the mass solves).
-//
-//  RelaxOptions::reference, when set (not NaN), replaces eta(u_n) in r(gamma) by a given value,
-//  usually eta(u_0): every step then returns the entropy to that same value, so the rounding of
-//  the entropy evaluations does not add up over the steps as it does when each step aims at the
-//  value of the step before.  (With a production e != 0 the step aims at reference + gamma dt e.)
 //
 //  Used by ExplicitRK::step_relaxed, SSPRK::step_relaxed and ImplicitRK::step_relaxed.
 //
@@ -57,6 +61,19 @@ inline RelaxSolver relax_solver(std::string m)
     if (m == "brent") return RelaxSolver::Brent;
     throw std::invalid_argument("relaxation: unknown root solver '" + m + "'; use auto, newton, secant or brent");
 }
+
+/// Which value of the entropy a relaxed step aims at (see the top of this file).
+enum class RelaxReference { Initial, Previous };
+
+inline RelaxReference relax_reference(std::string m)
+{
+    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (m == "initial") return RelaxReference::Initial;
+    if (m == "previous") return RelaxReference::Previous;
+    throw std::invalid_argument("relaxation: unknown reference '" + m + "'; use initial or previous");
+}
+
+inline const char *relax_reference_name(RelaxReference r) { return r == RelaxReference::Initial ? "initial" : "previous"; }
 
 inline const char *relax_solver_name(RelaxSolver s)
 {
@@ -91,9 +108,9 @@ struct Entropy {
 struct RelaxOptions {
     RelaxSolver solver = RelaxSolver::Auto;
     bool conserved = false;          ///< take e = 0: the entropy is conserved by f, whatever the stages say
+    RelaxReference reference = RelaxReference::Initial;   ///< aim at the running reference (initial) or at eta(u_n)
     double tol = 1e-14;              ///< stop when |gamma_{k+1} - gamma_k| <= tol max(1, |gamma|)
     int maxiter = 20;                ///< iterations of Newton or the secant method (Brent: 5 maxiter)
-    double reference = std::numeric_limits<double>::quiet_NaN();   ///< the value the entropy returns to; NaN: eta(u_n)
 };
 
 struct RelaxInfo {
@@ -103,6 +120,8 @@ struct RelaxInfo {
     RelaxSolver solver = RelaxSolver::Auto;   ///< the method that produced gamma
     double residual = 0.0;           ///< |r(gamma)|, 0 for the closed form
     double production = 0.0;         ///< dt e = dt sum b_i <eta'(U_i), k_i>, the entropy change of the step
+    double target = std::numeric_limits<double>::quiet_NaN();   ///< eta_ref + gamma dt e, the value aimed at
+                                                                 ///< (RelaxReference::Initial; NaN with Previous)
     std::string message;             ///< why it failed, empty on success
 };
 
@@ -293,7 +312,10 @@ struct RelaxRoot {
  * The relaxation of one Runge-Kutta step, for any tableau, explicit or implicit: the stepper calls
  * begin(), then stage(U_i, k_i, b_i) for every stage (U_i the stage value, k_i = M^{-1} f(t_i, U_i)
  * or the stage derivative K_i), then finish(u, dt), which finds gamma and sets
- * u <- u + gamma dt sum_i b_i k_i.  A Relaxation keeps its work vectors between steps.
+ * u <- u + gamma dt sum_i b_i k_i.  A Relaxation keeps its work vectors between steps, and with
+ * RelaxReference::Initial the running reference value of the entropy: eta(u) at the first relaxed
+ * step, then target = reference + gamma dt e after each successful step.  set_reference(v) sets it
+ * (NaN: take eta(u) again at the next step, e.g. for a new initial state).
  */
 class Relaxation {
 public:
@@ -339,43 +361,55 @@ public:
         RelaxInfo I;
         I.production = dt * e;
         const double eps = std::numeric_limits<double>::epsilon();
-        const bool has_ref = !std::isnan(opt_.reference);
         bool ok = false;
+        // eta_ref: the running reference (taken as eta(u) at the first step), or eta(u_n)
+        const bool fixed = opt_.reference == RelaxReference::Initial;
+        double etau = std::numeric_limits<double>::quiet_NaN();
+        if (fixed)
+        {
+            etau = eta(u);
+            if (!std::isfinite(ref_)) ref_ = etau;
+        }
         if (H.quadratic() && (opt_.solver == RelaxSolver::Auto || opt_.solver == RelaxSolver::Closed))
         {
             apply_E(d_, Ev_);
             const double dEd = dot(d_, Ev_), uEd = dot(u, Ev_);
+            // r(gamma) = c + b gamma + a gamma^2, c = eta(u_n) - eta_ref (0 with Previous)
+            const double c = fixed ? etau - ref_ : 0.0;
             I.solver = RelaxSolver::Closed;
-            if (dEd == 0.0) { I.gamma = 1.0; ok = true; }        // nothing moves the entropy
-            else if (has_ref)
+            if (dEd == 0.0)                                      // nothing moves the entropy quadratically
             {
-                // 1/2 <u,Eu> - ref + gamma dt (<u,Ed> - e) + 1/2 gamma^2 dt^2 <d,Ed> = 0: the root that
-                // tends to 2 (e - <u,Ed>) / (dt <d,Ed>) as 1/2 <u,Eu> -> ref, in the form without cancellation
-                apply_E(u, W_);
-                const double c0 = 0.5 * dot(u, W_) - opt_.reference;
-                const double B = dt * (uEd - e), A = 0.5 * dt * dt * dEd;
-                const double disc = B * B - 4.0 * A * c0;
-                if (disc < 0.0 || B == 0.0) I.message = "closed form: no real root for the reference entropy " + detail::relax_num(opt_.reference);
-                else
-                {
-                    const double q = -0.5 * (B + (B > 0.0 ? 1.0 : -1.0) * std::sqrt(disc));
-                    I.gamma = q / A;
-                    I.residual = std::abs(c0 + I.gamma * B + I.gamma * I.gamma * A);
-                    ok = detail::RelaxRoot::admissible(I.gamma);
-                    if (!ok) I.message = "closed form: gamma = " + detail::relax_num(I.gamma) + " is not a positive root (dt too large?)";
-                }
+                const double b = dt * (uEd - e);
+                I.gamma = (c == 0.0 || b == 0.0) ? 1.0 : -c / b;
+                ok = detail::RelaxRoot::admissible(I.gamma);
+                if (!ok) I.message = "closed form: gamma = " + detail::relax_num(I.gamma) + " is not a positive root";
             }
-            else
+            else if (c == 0.0)
             {
                 I.gamma = 2.0 * (e - uEd) / (dt * dEd);
                 ok = detail::RelaxRoot::admissible(I.gamma);
                 if (!ok) I.message = "closed form: gamma = " + detail::relax_num(I.gamma) + " is not a positive root (dt too large?)";
             }
+            else
+            {
+                const double a = 0.5 * dt * dt * dEd, b = dt * (uEd - e), D = b * b - 4.0 * a * c;
+                if (!(D >= 0.0))
+                    I.message = "closed form: the entropy cannot reach its reference value along this step (dt too large, "
+                                "or the reference far from eta(u_n)?)";
+                else
+                {
+                    // the root that tends to -b/a (the one of the Previous case) as c -> 0, free of cancellation
+                    const double q = -0.5 * (b + (b >= 0.0 ? 1.0 : -1.0) * std::sqrt(D));
+                    I.gamma = q / a;
+                    ok = detail::RelaxRoot::admissible(I.gamma);
+                    if (!ok) I.message = "closed form: gamma = " + detail::relax_num(I.gamma) + " is not a positive root (dt too large?)";
+                }
+            }
         }
         else
         {
             const bool deriv = H.has_derivative();
-            const double eta0 = has_ref ? opt_.reference : eta(u);
+            const double eta0 = fixed ? ref_ : eta(u);
             W_.resize(n);
             auto trial = [&](double g) {                         // W = u + g dt d
                 const double w = g * dt;
@@ -387,7 +421,7 @@ public:
             detail::RelaxRoot R;
             R.r = [&](double g) { trial(g); return eta(W_) - eta0 - g * dt * e; };
             if (deriv) R.dr = [&](double g) { trial(g); return dt * deta(W_, d_) - dt * e; };
-            R.floor = 64.0 * eps * (std::abs(eta0) + std::abs(dt * e));
+            R.floor = 64.0 * eps * (std::abs(eta0) + std::abs(dt * e));   // eta0 = eta_ref
             R.tol = opt_.tol;
             R.maxiter = opt_.maxiter;
             RelaxSolver m = opt_.solver;
@@ -408,6 +442,7 @@ public:
         }
         I.converged = ok;
         if (!ok) return I;
+        if (fixed) ref_ = I.target = ref_ + I.gamma * dt * e;
         const double w = I.gamma * dt;
         const double *dd = d_.data();
         double *uu = u.data();
@@ -415,6 +450,11 @@ public:
         for (long q = 0; q < nl; ++q) uu[q] += w * dd[q];
         return I;
     }
+
+    /// The running reference value of the entropy (RelaxReference::Initial), NaN before the first step.
+    double reference() const { return ref_; }
+    /// Set the reference value; NaN takes eta(u) at the next relaxed step.
+    void set_reference(double v) { ref_ = v; }
 
     const Vec &direction() const { return d_; }      ///< d = sum_i b_i k_i of the current step
     double production_rate() const { return e_; }   ///< e = sum_i b_i <eta'(U_i), k_i>
@@ -424,6 +464,7 @@ private:
     RelaxOptions opt_;
     std::size_t n_ = 0;
     double e_ = 0.0;
+    double ref_ = std::numeric_limits<double>::quiet_NaN();
     Vec d_, W_, Ev_;
 
     double dot(const Vec &x, const Vec &y) const { return ddot(x.data(), y.data(), n_); }

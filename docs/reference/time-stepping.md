@@ -162,7 +162,7 @@ use `newton`.
 | `krylov_iterations` | int | Krylov iterations over all steps. |
 | `residual` | float | $\lVert F(x) \rVert_2$ at the end. |
 
-### G.6 `IRK(M, rhs, dt, method="gauss", stages=2, *, jacobian=None, unknown=None, time=None, t0=0.0, left=None, right=None, dirichlet=None, newton="exact", tol=1e-12, rtol=0, xtol=1e-12, maxiter=20, line_search=False, backend="Auto", refresh="auto", relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference=None)`
+### G.6 `IRK(M, rhs, dt, method="gauss", stages=2, *, jacobian=None, unknown=None, time=None, t0=0.0, left=None, right=None, dirichlet=None, newton="exact", tol=1e-12, rtol=0, xtol=1e-12, maxiter=20, line_search=False, backend="Auto", refresh="auto", relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial")`
 
 Implicit Runge-Kutta stepper for $M u' = f(t, u)$, with optional time-dependent
 data on the built-in boundary conditions (manual, Sections [7.6](../manual.md#76-implicit-runge-kutta-time-stepping-and-algebraic-systems) and [7.7](../manual.md#77-tolerances-round-off-and-conservation)). On a 2D mesh see [L.11](elements-2d.md#l11-irk-on-2d-meshes)
@@ -230,7 +230,7 @@ data on the built-in boundary conditions (manual, Sections [7.6](../manual.md#76
 | `b` | array, length $s$ | Weights. |
 | `c` | array, length $s$ | Nodes, the row sums of `A`. |
 
-### G.8 `SSPRK(M, rhs, dt, order=3, stages=None, *, limiter=None, unknown=None, time=None, t0=0.0, backend="Auto", relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference=None)`
+### G.8 `SSPRK(M, rhs, dt, order=3, stages=None, *, limiter=None, unknown=None, time=None, t0=0.0, backend="Auto", relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial")`
 
 Explicit strong-stability-preserving Runge-Kutta stepper for $M u' = f(t, u)$
 ([manual, Section 7.8](../manual.md#78-explicit-ssp-runge-kutta-and-limiting)).
@@ -330,7 +330,7 @@ $\alpha \le 1$ that keeps the vertex values within the means of the triangles ar
 part. Members as for `TVBLimiter`: `lim(u)` (in place), `limit(c)` (a copy), `troubled`, and
 `alpha`, the factors of the last call.
 
-### G.10 `ERK(M, rhs, dt, method="rk4", *, unknown=None, time=None, t0=0.0, backend="Auto", solver_options=None, relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference=None)`
+### G.10 `ERK(M, rhs, dt, method="rk4", *, unknown=None, time=None, t0=0.0, backend="Auto", solver_options=None, relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial")`
 
 Explicit Runge-Kutta stepper for $M u' = f(t, u)$ ([manual, Section 7.9](../manual.md#79-classical-explicit-runge-kutta)).
 
@@ -352,8 +352,8 @@ Explicit Runge-Kutta stepper for $M u' = f(t, u)$ ([manual, Section 7.9](../manu
 | `relax_tol` | float | `1e-14` | Stop when the change of $\gamma$ is below `relax_tol` times $\max(1, |\gamma|)$, or when $|r(\gamma)|$ has reached the rounding level of $\eta$. |
 | `relax_maxiter` | int | `20` | Iterations of Newton or the secant method (Brent: five times as many). |
 | `relax_time` | str | `"idt"` | `"idt"`: the time advances by $\gamma \Delta t$ (order kept). `"fixed"`: by $\Delta t$ (one order lower). |
-| `relax_conserved` | bool | `False` | Take $\sum_i b_i \langle \eta'(U_i), k_i \rangle = 0$: the entropy returns to its old value at every step, whatever error the stages carry (a Krylov tolerance here, a Newton tolerance in `IRK`). |
-| `relax_reference` | float or `None` | `None` | The value $\eta_{\mathrm{ref}}$ the entropy returns to, usually $\eta(u_0)$: $\gamma$ solves $\eta(u_n + \gamma \Delta t\, d) = \eta_{\mathrm{ref}} + \gamma \Delta t\, e$. The rounding of the entropy then does not add up from step to step. `None`: $\eta(u_n)$. Also the attribute `rk.relax_reference`, which can be set between steps. |
+| `relax_conserved` | bool | `False` | Take $\sum_i b_i \langle \eta'(U_i), k_i \rangle = 0$: the entropy returns to its reference value at every step, whatever error the stages carry (a Krylov tolerance here, a Newton tolerance in `IRK`). |
+| `relax_reference` | str or float | `"initial"` | The value each step aims at. `"initial"` is $\eta(u_0)$ at the first relaxed step plus $\gamma$ times the production of every step, constant for a conserved entropy, so the rounding errors of the steps do not add up. `"previous"` is $\eta(u_n)$. A number is the value to start from instead of $\eta(u_0)$. |
 
 **Raises** `ValueError` for an unknown method name or a tableau that is not
 strictly lower triangular, or whose weights do not sum to 1, or for an unknown
@@ -370,6 +370,7 @@ another kind.
 | `t`, `dt` | attribute | float | Current time and step size. |
 | `method`, `order`, `stages` | attribute | str, int, int | The tableau (`order` is 0 for a user tableau). |
 | `gamma`, `relax_info` | attribute | float, `RelaxInfo` | The relaxation parameter and report of the last relaxed step (`1.0` and `None` before one). |
+| `relax_reference_value` | attribute, settable | float or `None` | The running reference value of the entropy (`None` before the first relaxed step and with `relax_reference="previous"`). Set a number to aim at it from the next step on, or `None` to take $\eta(u)$ again at the next relaxed step. Steps with `relax=False` leave it alone. |
 | `solver` | attribute | `SparseSolver`, `LinearSolver` or `None` | The factored solver of $M$ (`None` for $M = I$). On a 2D space `rk.solver.backend` is `"cholesky"`, `"ldlt"` or `"lu"` with `backend="Auto"`, and `rk.solver.factor` holds the Cholesky's `nnz_L`, `min_pivot`, `max_pivot`, `ordering`. With a Krylov backend a `KrylovMassSolver`: `backend`, `iterations` (per solve), `info` (the last `KrylovInfo`), `precond`, `tol`, `reset()` (drop the warm start). |
 
 The C++ class is `femd::ExplicitRK` in `timestep/explicit_rk.hpp`, with
@@ -378,12 +379,12 @@ The C++ class is `femd::ExplicitRK` in `timestep/explicit_rk.hpp`, with
 relaxed step: `H` an `Entropy` (`Entropy::quadratic_form(E)` with `E(x, y)`
 setting $y = Ex$, or `Entropy::general(eta, deta)` with `deta(v, w)` $=
 \langle \eta'(v), w \rangle$, which may be empty), `opt` a `RelaxOptions`
-(`solver`, `tol`, `maxiter`). It returns a `RelaxInfo` and leaves `u` unchanged
+(`solver`, `tol`, `maxiter`, `conserved`, and `reference`, a `RelaxReference`, `Initial` by default or `Previous`). It returns a `RelaxInfo` and leaves `u` unchanged
 when `converged` is false. The caller advances the time by `gamma * dt`. The relaxation itself is `femd::Relaxation` in
 `timestep/relaxation.hpp` (`begin`, `stage(U_i, k_i, b_i)`, `finish(u, dt)`), shared with
 `SSPRK::step_relaxed(u, t, dt, rate, H, opt)` (`SSPRK::weights()` gives the Butcher weights of
 its stages) and `ImplicitRK::step_relaxed(u, t, dt, residual, mass, solve, H, opt, info, k0)`.
-`RelaxOptions::conserved` is `relax_conserved`. `RelaxOptions::reference` is `relax_reference` (NaN when not set).
+`RelaxOptions::conserved` is `relax_conserved` and `RelaxOptions::reference` is `relax_reference`. With `Initial` the `Relaxation` keeps the running reference between steps. `rk.relaxation().reference()` reads it (NaN before the first relaxed step) and `set_reference(v)` sets it (NaN takes $\eta(u)$ again at the next step).
 
 ### G.10a `RelaxInfo`
 
@@ -398,3 +399,4 @@ The report of a relaxed `ERK`, `SSPRK` or `IRK` step, `rk.relax_info`.
 | `residual` | float | $|r(\gamma)|$ (0 for the closed form). |
 | `production` | float | $\Delta t \sum_i b_i \langle \eta'(U_i), k_i \rangle$. The step changed $\eta$ by `gamma * production` (0 for an entropy given without a derivative, and with `relax_conserved=True`). |
 | `message` | str | Why the step failed, empty on success. |
+| `target` | float or `None` | The value of $\eta$ the step aimed at, the reference value plus `gamma * production`. `None` with `relax_reference="previous"` and for a failed step. |
