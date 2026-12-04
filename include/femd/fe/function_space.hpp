@@ -18,12 +18,52 @@
 #include "femd/mesh/mesh1d.hpp"
 #include "femd/fe/constraint_operator.hpp"
 #include "femd/fe/boundary_condition.hpp"
+#include "femd/util/omp.hpp"      // FEMD_NO_FP_CONTRACT
 #include <map>
 #include <algorithm>
 #include <stdexcept>
 #include <vector>
 
 namespace femd {
+
+namespace detail {
+/**
+ * @brief sum_k c[d[k]] a[k] by differences of the coefficients (summation by parts),
+ *            sum_k c_k a_k = sum_{k < n-1} (c_k - c_{k+1}) S_k + c_{n-1} S_{n-1},   S_k = a_0 + ... + a_k,
+ *        without its last term.  For the derivatives a_k = D^m N_k (m >= 1) of n functions that sum
+ *        to one, S_{n-1} is zero, but its computed value is a rounding error, and on a uniform mesh
+ *        the same one in every element.  Leaving the term out makes every derivative of a constant
+ *        field exactly zero, where the plain sum gives it a bias c S_{n-1} that adds up over the
+ *        elements and over the steps of a time integration (the mass of u_t + u_x = 0 with cubic
+ *        Lagrange elements drifted by 6e-12 in 10^4 steps).  No fused multiply-adds, so the result
+ *        is the same on every compiler.
+ */
+template <class Scalar>
+inline Scalar field_sum_by_differences(const Scalar *c, const int *d, const double *a, int n)
+{
+    FEMD_NO_FP_CONTRACT
+    Scalar s(0);
+    double S = 0.0;
+    for (int k = 0; k + 1 < n; ++k)
+    {
+        S += a[k];
+        s += (c[d[k]] - c[d[k + 1]]) * S;
+    }
+    return s;
+}
+
+/// @brief sum_k c[d[k]] a[k], the value or a derivative of a field on one element from the n
+///        values a of its local functions; by differences of the coefficients when asked
+///        (a derivative on an element whose functions sum to one, FunctionSpace::sums_to_one).
+template <class Scalar>
+inline Scalar field_sum(const Scalar *c, const int *d, const double *a, int n, bool by_differences)
+{
+    if (by_differences) return field_sum_by_differences(c, d, a, n);
+    Scalar s(0);
+    for (int k = 0; k < n; ++k) s += c[d[k]] * a[k];
+    return s;
+}
+} // namespace detail
 
 class FunctionSpace {
 public:
@@ -56,6 +96,9 @@ public:
     }
     /// @brief Representative coordinate of raw function i: the node (Lagrange) or Greville abscissa (splines).
     virtual double raw_coordinate(int i) const = 0;
+    /// @brief Whether the raw local functions of every element sum to one (B-splines, the Lagrange
+    ///        and the Lobatto DG bases; not the Legendre DG basis).  See sums_to_one().
+    virtual bool raw_partition_of_unity() const { return false; }
 
     // ---- boundary conditions ------------------------------------------------
     const BCSpec &bc() const { return bc_; }
@@ -79,6 +122,12 @@ public:
     int nloc(int e) const { return static_cast<int>(edofs_[e].size()); }
     /// @brief Largest nloc(e) over the mesh.  Always <= raw_nloc().
     int nloc_max() const { return nloc_max_; }
+    /// @brief Whether the adapted functions on element e sum to one, so that their derivatives sum
+    ///        to zero and a derivative of a field is evaluated by differences of its coefficients
+    ///        (detail::field_sum).  True when the raw basis is a partition of unity and every raw
+    ///        function of the element is kept with total weight exactly 1: all elements of a free or
+    ///        periodic space, not those that lost a function to an essential condition.
+    bool sums_to_one(int e) const { return pou_[static_cast<std::size_t>(e)] != 0; }
 
     /**
      * @brief Adapted local functions on element e at physical x.
@@ -232,6 +281,8 @@ protected:
         int ne = nelem(), nl = raw_nloc();
         edofs_.assign(ne, {});
         adapt_.assign(ne, std::vector<std::vector<std::pair<int, double>>>(nl));
+        pou_.assign(static_cast<std::size_t>(ne), 0);
+        const bool raw_pou = raw_partition_of_unity();
         uband_ = 0; nloc_max_ = 0;
         for (int e = 0; e < ne; ++e)
         {
@@ -256,6 +307,15 @@ protected:
                     uband_ = std::max(uband_, dist);
                 }
             nloc_max_ = std::max(nloc_max_, static_cast<int>(d.size()));
+            // sum_k N_k = sum_l (sum_k C_kl) B_l = 1 when every raw function has total weight 1
+            bool one = raw_pou;
+            for (int l = 0; l < nl && one; ++l)
+            {
+                double w = 0.0;
+                for (const auto &kc : adapt_[e][l]) w += kc.second;
+                one = (w == 1.0);
+            }
+            pou_[static_cast<std::size_t>(e)] = one ? 1 : 0;
         }
     }
 
@@ -268,6 +328,7 @@ private:
     ConstraintBuild build_;
     std::vector<std::vector<int>> edofs_;                                  // e -> adapted dofs
     std::vector<std::vector<std::vector<std::pair<int, double>>>> adapt_;  // e -> l -> (k, c)
+    std::vector<char> pou_;                                                // e -> the adapted functions sum to one
     int uband_ = 0, nloc_max_ = 0;
     mutable std::vector<double> raw_buf_;
 };

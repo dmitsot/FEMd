@@ -45,6 +45,7 @@ public:
         tab_.assign(static_cast<std::size_t>(nf()) * 2 * (nder_ + 1) * nloc_max_, 0.0);
         dofs_.assign(static_cast<std::size_t>(nf()) * 2 * nloc_max_, -1);
         nloc_.assign(static_cast<std::size_t>(nf()) * 2, 0);
+        pou_.assign(static_cast<std::size_t>(nf()) * 2, 0);
         const int nfac = nf();
         FEMD_OMP_PARALLEL_IF(nfac > FEMD_OMP_THRESHOLD)       // each facet writes its own slots
         {
@@ -57,6 +58,7 @@ public:
                 const std::vector<int> &d = V.element_dofs(e);
                 const int na = static_cast<int>(d.size());
                 nloc_[2 * f + s] = na;
+                pou_[2 * f + s] = V.sums_to_one(e) ? 1 : 0;
                 for (int k = 0; k < na; ++k) dofs_[(2 * f + s) * nloc_max_ + k] = d[k];
                 // side 0 is the element on the left, traced at its right end (xi = +1); side 1 at xi = -1
                 V.eval_on_element_ref(e, s == 0 ? 1.0 : -1.0, nder_, vals, raw);
@@ -76,6 +78,8 @@ public:
     double x(int f, int s) const { return xs_[2 * f + s]; }
     int nloc(int f, int s) const { return nloc_[2 * f + s]; }
     const int *dofs(int f, int s) const { return &dofs_[static_cast<std::size_t>(2 * f + s) * nloc_max_]; }
+    /// @brief Whether the functions of the element on side s sum to one (FunctionSpace::sums_to_one).
+    bool sums_to_one(int f, int s) const { return pou_[static_cast<std::size_t>(2 * f + s)] != 0; }
     /// @brief d^m N_{dofs(f,s)[k]} / dx^m at the facet point, k = 0..nloc(f,s)-1.
     const double *values(int f, int s, int m) const
     {
@@ -91,6 +95,7 @@ private:
 
     int nder_ = 0, nloc_max_ = 0;
     std::vector<int> elem_, dofs_, nloc_;
+    std::vector<char> pou_;
     std::vector<double> xs_, tab_;
 };
 
@@ -169,11 +174,7 @@ inline std::vector<double> facet_values(const FacetCache &F, const std::vector<d
     FEMD_OMP_FOR_IF(F.nf() > FEMD_OMP_THRESHOLD)
     for (int f = 0; f < F.nf(); ++f)
     {
-        const int *d = F.dofs(f, s);
-        const double *v = F.values(f, s, m);
-        double acc = 0.0;
-        for (int k = 0; k < F.nloc(f, s); ++k) acc += coeffs[d[k]] * v[k];
-        out[f] = acc;
+        out[f] = detail::field_sum(coeffs.data(), F.dofs(f, s), F.values(f, s, m), F.nloc(f, s), m >= 1 && F.sums_to_one(f, s));
     }
     return out;
 }

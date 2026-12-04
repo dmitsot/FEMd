@@ -162,7 +162,7 @@ use `newton`.
 | `krylov_iterations` | int | Krylov iterations over all steps. |
 | `residual` | float | $\lVert F(x) \rVert_2$ at the end. |
 
-### G.6 `IRK(M, rhs, dt, method="gauss", stages=2, *, jacobian=None, unknown=None, time=None, t0=0.0, left=None, right=None, dirichlet=None, newton="exact", tol=1e-12, rtol=0, xtol=1e-12, maxiter=20, line_search=False, backend="Auto", refresh="auto", relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial")`
+### G.6 `IRK(M, rhs, dt, method="gauss", stages=2, *, jacobian=None, unknown=None, time=None, t0=0.0, left=None, right=None, dirichlet=None, newton="exact", tol=1e-12, rtol=0, xtol=1e-12, maxiter=20, line_search=False, backend="Auto", refresh="auto", relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial", relax_floor=64.0, relax_atol=0.0)`
 
 Implicit Runge-Kutta stepper for $M u' = f(t, u)$, with optional time-dependent
 data on the built-in boundary conditions (manual, Sections [7.6](../manual.md#76-implicit-runge-kutta-time-stepping-and-algebraic-systems) and [7.7](../manual.md#77-tolerances-round-off-and-conservation)). On a 2D mesh see [L.11](elements-2d.md#l11-irk-on-2d-meshes)
@@ -189,7 +189,7 @@ data on the built-in boundary conditions (manual, Sections [7.6](../manual.md#76
 | `line_search` | bool | `False` | Armijo backtracking in the stage solve: the Newton step is halved until the stage residual decreases. |
 | `backend` | `Solver` or name | `"Auto"` | Backend for the stage Jacobian. |
 | `refresh` | `"auto"` or int | `"auto"` | With `newton="frozen"`, when to factor anew at the next step. `"auto"`: after a step with more than `maxiter // 2` iterations, or after a step on an older factorization with more than the last new one's count plus half of it (at least 2 more). An int `k`: after a step with more than `k` iterations. The same rule in 1D and 2D. |
-| `relax`, `relax_solver`, `relax_tol`, `relax_maxiter`, `relax_time`, `relax_conserved`, `relax_reference` | as in `ERK` (G.10) | `None`, ... | Relaxation (RRK) of the converged stages, not with boundary data ([manual, Section 7.9](../manual.md#79-classical-explicit-runge-kutta)). |
+| `relax`, `relax_solver`, `relax_tol`, `relax_maxiter`, `relax_time`, `relax_conserved`, `relax_reference`, `relax_floor`, `relax_atol` | as in `ERK` (G.10) | `None`, ... | Relaxation (RRK) of the converged stages, not with boundary data ([manual, Section 7.9](../manual.md#79-classical-explicit-runge-kutta)). |
 
 **Output.** An `IRK` object.
 
@@ -230,7 +230,7 @@ data on the built-in boundary conditions (manual, Sections [7.6](../manual.md#76
 | `b` | array, length $s$ | Weights. |
 | `c` | array, length $s$ | Nodes, the row sums of `A`. |
 
-### G.8 `SSPRK(M, rhs, dt, order=3, stages=None, *, limiter=None, unknown=None, time=None, t0=0.0, backend="Auto", relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial")`
+### G.8 `SSPRK(M, rhs, dt, order=3, stages=None, *, limiter=None, unknown=None, time=None, t0=0.0, backend="Auto", relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial", relax_floor=64.0, relax_atol=0.0)`
 
 Explicit strong-stability-preserving Runge-Kutta stepper for $M u' = f(t, u)$
 ([manual, Section 7.8](../manual.md#78-explicit-ssp-runge-kutta-and-limiting)).
@@ -248,7 +248,7 @@ Explicit strong-stability-preserving Runge-Kutta stepper for $M u' = f(t, u)$
 | `unknown` | Function or str | `None` | Which Function of the forms is the state, when they contain more than one. |
 | `time`, `t0` | `Constant`, float | `None`, `0.0` | As for `IRK`. The Constant is set to each stage's time. |
 | `backend` | `Solver` or name | `"Auto"` | Backend for `M`. |
-| `relax`, `relax_solver`, `relax_tol`, `relax_maxiter`, `relax_time`, `relax_conserved`, `relax_reference` | as in `ERK` (G.10) | `None`, ... | Relaxation (RRK), order 2 or more and no limiter ([manual, Section 7.9](../manual.md#79-classical-explicit-runge-kutta)). |
+| `relax`, `relax_solver`, `relax_tol`, `relax_maxiter`, `relax_time`, `relax_conserved`, `relax_reference`, `relax_floor`, `relax_atol` | as in `ERK` (G.10) | `None`, ... | Relaxation (RRK), order 2 or more and no limiter ([manual, Section 7.9](../manual.md#79-classical-explicit-runge-kutta)). |
 
 **Members**
 
@@ -330,7 +330,7 @@ $\alpha \le 1$ that keeps the vertex values within the means of the triangles ar
 part. Members as for `TVBLimiter`: `lim(u)` (in place), `limit(c)` (a copy), `troubled`, and
 `alpha`, the factors of the last call.
 
-### G.10 `ERK(M, rhs, dt, method="rk4", *, unknown=None, time=None, t0=0.0, backend="Auto", solver_options=None, relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial")`
+### G.10 `ERK(M, rhs, dt, method="rk4", *, unknown=None, time=None, t0=0.0, backend="Auto", solver_options=None, relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial", relax_floor=64.0, relax_atol=0.0)`
 
 Explicit Runge-Kutta stepper for $M u' = f(t, u)$ ([manual, Section 7.9](../manual.md#79-classical-explicit-runge-kutta)).
 
@@ -349,10 +349,12 @@ Explicit Runge-Kutta stepper for $M u' = f(t, u)$ ([manual, Section 7.9](../manu
 | `solver_options` | dict or `None` | `None` | Krylov backends only: `precond` (`"jacobi"`, `"ssor"`, `"ilu0"`, `None`, or a preconditioner), `tol` (`1e-12`), `maxiter`, `restart` (30), `k_aug` (2), `warm_start` (`True`). |
 | `relax` | `Matrix`, `SparseMatrix`, `Form`, callable, `(eta, grad)` or `None` | `None` | The entropy of relaxation (RRK, [manual, Section 7.9](../manual.md#79-classical-explicit-runge-kutta)): a symmetric matrix or constant rank-2 Form $E$ ($\eta = \tfrac12 u^T E u$), a rank-0 Form in the unknown, a pair of callables `eta(U)`, `grad(U)`, or a callable `eta` alone for an entropy that $f$ conserves. `None`: no relaxation. |
 | `relax_solver` | str | `"auto"` | The root solver of the relaxation equation: `"auto"` (closed form for a quadratic entropy, Newton with a derivative, secant without, Brent when these fail), `"newton"`, `"secant"`, `"brent"`. |
-| `relax_tol` | float | `1e-14` | Stop when the change of $\gamma$ is below `relax_tol` times $\max(1, |\gamma|)$, or when $|r(\gamma)|$ has reached the rounding level of $\eta$. |
+| `relax_tol` | float | `1e-14` | Stop when the change of $\gamma$ is below `relax_tol` times $\max(1, |\gamma|)$, or when $|r(\gamma)|$ has reached the rounding level of $\eta$ (`relax_floor`). |
 | `relax_maxiter` | int | `20` | Iterations of Newton or the secant method (Brent: five times as many). |
 | `relax_time` | str | `"idt"` | `"idt"`: the time advances by $\gamma \Delta t$ (order kept). `"fixed"`: by $\Delta t$ (one order lower). |
 | `relax_conserved` | bool | `False` | Take $\sum_i b_i \langle \eta'(U_i), k_i \rangle = 0$: the entropy returns to its reference value at every step, whatever error the stages carry (a Krylov tolerance here, a Newton tolerance in `IRK`). |
+| `relax_floor` | float | `64.0` | The rounding level of $r$ in units of $\epsilon\, (|\eta_{\mathrm{ref}}| + |\Delta t\, e|)$, with $\Delta t\, e$ the production of the step. The iteration stops once two iterates in a row have $|r(\gamma)|$ at or below it. A smaller value brings the entropy closer to its reference with more evaluations of $\eta$. Below about 1 Newton and the secant method often do not converge (`"auto"` then goes to Brent). `0` leaves only `relax_tol`. Not used by the closed form of a quadratic entropy. |
+| `relax_atol` | float | `0.0` | An absolute level added to the relative one, in the units of the entropy: the iteration stops once $|r(\gamma)| \le$ `relax_atol` $+$ `relax_floor` $\cdot\, \epsilon\, (|\eta_{\mathrm{ref}}| + |\Delta t\, e|)$. For an entropy whose reference value is zero or very small, where the relative level is zero. `relax_floor=0` with `relax_atol > 0` is an absolute test alone. |
 | `relax_reference` | str or float | `"initial"` | The value each step aims at. `"initial"` is $\eta(u_0)$ at the first relaxed step plus $\gamma$ times the production of every step, constant for a conserved entropy, so the rounding errors of the steps do not add up. `"previous"` is $\eta(u_n)$. A number is the value to start from instead of $\eta(u_0)$. |
 
 **Raises** `ValueError` for an unknown method name or a tableau that is not
@@ -379,12 +381,12 @@ The C++ class is `femd::ExplicitRK` in `timestep/explicit_rk.hpp`, with
 relaxed step: `H` an `Entropy` (`Entropy::quadratic_form(E)` with `E(x, y)`
 setting $y = Ex$, or `Entropy::general(eta, deta)` with `deta(v, w)` $=
 \langle \eta'(v), w \rangle$, which may be empty), `opt` a `RelaxOptions`
-(`solver`, `tol`, `maxiter`, `conserved`, and `reference`, a `RelaxReference`, `Initial` by default or `Previous`). It returns a `RelaxInfo` and leaves `u` unchanged
+(`solver`, `tol`, `maxiter`, `floor`, `atol`, `conserved`, and `reference`, a `RelaxReference`, `Initial` by default or `Previous`). It returns a `RelaxInfo` and leaves `u` unchanged
 when `converged` is false. The caller advances the time by `gamma * dt`. The relaxation itself is `femd::Relaxation` in
 `timestep/relaxation.hpp` (`begin`, `stage(U_i, k_i, b_i)`, `finish(u, dt)`), shared with
 `SSPRK::step_relaxed(u, t, dt, rate, H, opt)` (`SSPRK::weights()` gives the Butcher weights of
 its stages) and `ImplicitRK::step_relaxed(u, t, dt, residual, mass, solve, H, opt, info, k0)`.
-`RelaxOptions::conserved` is `relax_conserved` and `RelaxOptions::reference` is `relax_reference`. With `Initial` the `Relaxation` keeps the running reference between steps. `rk.relaxation().reference()` reads it (NaN before the first relaxed step) and `set_reference(v)` sets it (NaN takes $\eta(u)$ again at the next step).
+`RelaxOptions::conserved` is `relax_conserved`, `RelaxOptions::floor` is `relax_floor`, `RelaxOptions::atol` is `relax_atol` and `RelaxOptions::reference` is `relax_reference`. With `Initial` the `Relaxation` keeps the running reference between steps. `rk.relaxation().reference()` reads it (NaN before the first relaxed step) and `set_reference(v)` sets it (NaN takes $\eta(u)$ again at the next step).
 
 ### G.10a `RelaxInfo`
 

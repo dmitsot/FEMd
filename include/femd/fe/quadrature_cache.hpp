@@ -45,6 +45,8 @@ private:
         tab_.assign(static_cast<std::size_t>(nelem_) * nq_ * (nder_ + 1) * nloc_max_, 0.0);
         nloc_.assign(nelem_, 0);
         dofs_.assign(static_cast<std::size_t>(nelem_) * nloc_max_, -1);
+        pou_.assign(static_cast<std::size_t>(nelem_), 0);
+        for (int e = 0; e < nelem_; ++e) pou_[static_cast<std::size_t>(e)] = V.sums_to_one(e) ? 1 : 0;
 
         // Elements are independent and each writes its own slices of the tables, so
         // they run in parallel, each thread with its own evaluation buffers.
@@ -79,6 +81,10 @@ public:
     int nloc_max() const { return nloc_max_; }
     int nloc(int e) const { return nloc_[e]; }
     int dof(int e, int k) const { return dofs_[e * nloc_max_ + k]; }
+    /// @brief The nloc(e) dofs of element e, contiguous.
+    const int *dofs(int e) const { return &dofs_[static_cast<std::size_t>(e) * nloc_max_]; }
+    /// @brief Whether the functions of element e sum to one (FunctionSpace::sums_to_one).
+    bool sums_to_one(int e) const { return pou_[static_cast<std::size_t>(e)] != 0; }
     double x(int e, int q)      const { return xq_[e * nq_ + q]; }
     double weight(int e, int q) const { return w_[e * nq_ + q]; }
     /// @brief d^m N_{dof(e,k)} / dx^m at node (e,q).
@@ -98,6 +104,7 @@ private:
     bool lobatto_ = false;
     std::vector<double> xq_, w_, tab_;
     std::vector<int> nloc_, dofs_;
+    std::vector<char> pou_;
 };
 
 } // namespace femd

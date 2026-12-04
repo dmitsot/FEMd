@@ -563,9 +563,7 @@ private:
                 V.eval_on_element(e, x[static_cast<std::size_t>(i)], k, vals, raw);
                 const std::vector<int> &d = V.element_dofs(e);
                 const int na = static_cast<int>(d.size());
-                double sum = 0.0;
-                for (int kk = 0; kk < na; ++kk) sum += c[d[kk]] * vals[static_cast<std::size_t>(k) * na + kk];
-                out[static_cast<std::size_t>(i)] = sum;
+                out[static_cast<std::size_t>(i)] = detail::field_sum(c.data(), d.data(), &vals[static_cast<std::size_t>(k) * na], na, k >= 1 && V.sums_to_one(e));
             }
         }
         return out;

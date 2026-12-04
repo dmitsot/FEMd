@@ -91,9 +91,7 @@ static Vec evaluate(const FunctionSpace &V, DArr coeffs, DArr x, int k)
                 V.eval_on_element(e, xs[i], k, vals, raw);
                 const std::vector<int> &d = V.element_dofs(e);
                 const int na = static_cast<int>(d.size());
-                double sum = 0.0;
-                for (int kk = 0; kk < na; ++kk) sum += c[d[kk]] * vals[k * na + kk];
-                out[static_cast<std::size_t>(i)] = sum;
+                out[static_cast<std::size_t>(i)] = detail::field_sum(c, d.data(), &vals[static_cast<std::size_t>(k) * na], na, k >= 1 && V.sums_to_one(e));
             }
         }
     }
@@ -269,11 +267,12 @@ static Entropy make_entropy(nb::handle E, nb::handle eta, nb::handle deta, std::
 }
 
 static RelaxOptions make_relax_options(const std::string &solver, double tol, int maxiter, bool conserved,
-                                       const std::string &reference)
+                                       const std::string &reference, double floor, double atol)
 {
     RelaxOptions o;
     o.solver = relax_solver(solver); o.tol = tol; o.maxiter = maxiter; o.conserved = conserved;
     o.reference = relax_reference(reference);
+    o.floor = floor; o.atol = atol;
     return o;
 }
 
@@ -879,7 +878,8 @@ NB_MODULE(_femd, m)
              "LinearSolver (the factored mass matrix, applied in C++) or a callable r -> M^{-1} r.")
         .def("step_relaxed",
              [](ExplicitRK &rk, Vec u, double t, double dt, nb::callable f, nb::handle Minv, nb::handle E, nb::handle eta,
-                nb::handle deta, const std::string &solver, double tol, int maxiter, bool conserved, const std::string &reference) {
+                nb::handle deta, const std::string &solver, double tol, int maxiter, bool conserved, const std::string &reference,
+                double floor, double atol) {
                  const std::size_t n = u.shape(0);
                  KOp Mop = as_precon(Minv, n);
                  std::vector<double> uv(u.data(), u.data() + n), fb;
@@ -891,18 +891,19 @@ NB_MODULE(_femd, m)
                      Mop(fb, k);
                  };
                  Entropy H = make_entropy(E, eta, deta, n);
-                 RelaxInfo I = rk.step_relaxed(uv, t, dt, rate, H, make_relax_options(solver, tol, maxiter, conserved, reference));
+                 RelaxInfo I = rk.step_relaxed(uv, t, dt, rate, H, make_relax_options(solver, tol, maxiter, conserved, reference, floor, atol));
                  if (I.converged) std::copy(uv.begin(), uv.end(), u.data());
                  return relax_tuple(I);
              },
              "u"_a, "t"_a, "dt"_a, "f"_a, "Minv"_a.none(), "E"_a.none(), "eta"_a.none(), "deta"_a.none(), "solver"_a = "auto",
-             "tol"_a = 1e-14, "maxiter"_a = 20, "conserved"_a = false, "reference"_a = "initial",
+             "tol"_a = 1e-14, "maxiter"_a = 20, "conserved"_a = false, "reference"_a = "initial", "floor"_a = 64.0, "atol"_a = 0.0,
              "One relaxed step (RRK) in place: u <- u + gamma dt sum b_i k_i, gamma the root of eta(u + gamma dt d) = "
              "eta_ref + gamma dt sum b_i <eta'(U_i), k_i> (that sum taken as 0 with conserved=True).  eta_ref: with "
              "reference='initial' the running reference value (relax_reference: eta(u) at the first relaxed step, then the "
              "target of each step), with 'previous' eta(u).  The entropy: E (an "
              "AssembledMatrix, CSRMatrix or callable, symmetric: eta = 1/2 v.E v), or eta(v) with deta(v, w) = <eta'(v), w> "
-             "(None: eta conserved).  solver: auto, newton, secant, brent.  u is left unchanged when no gamma is found.  "
+             "(None: eta conserved).  solver: auto, newton, secant, brent.  floor: the rounding level of r in units of "
+             "eps |eta_ref|, where the iteration stops, atol an absolute level added to it (RelaxOptions).  u is left unchanged when no gamma is found.  "
              "Returns (gamma, iterations, converged, solver used, |r(gamma)|, dt e, message, target).")
         .def_prop_rw("relax_reference", [](const ExplicitRK &rk) { return relax_reference_get(rk.relaxation()); },
                      [](ExplicitRK &rk, nb::handle v) { relax_reference_set(rk.relaxation(), v); }, nb::arg("value").none(),
@@ -1055,7 +1056,8 @@ NB_MODULE(_femd, m)
                      "The Butcher weights b, in the order the stages are evaluated.")
         .def("step_relaxed",
              [](SSPRK &rk, Vec u, double t, double dt, nb::callable rate, nb::handle E, nb::handle eta, nb::handle deta,
-                const std::string &solver, double tol, int maxiter, bool conserved, const std::string &reference) {
+                const std::string &solver, double tol, int maxiter, bool conserved, const std::string &reference, double floor,
+                double atol) {
                  const std::size_t n = u.shape(0);
                  std::vector<double> uv(u.data(), u.data() + n);
                  auto r = [&](double tt, const std::vector<double> &U, std::vector<double> &k) {
@@ -1065,12 +1067,12 @@ NB_MODULE(_femd, m)
                      k.assign(a.data(), a.data() + n);
                  };
                  Entropy H = make_entropy(E, eta, deta, n);
-                 RelaxInfo I = rk.step_relaxed(uv, t, dt, r, H, make_relax_options(solver, tol, maxiter, conserved, reference));
+                 RelaxInfo I = rk.step_relaxed(uv, t, dt, r, H, make_relax_options(solver, tol, maxiter, conserved, reference, floor, atol));
                  if (I.converged) std::copy(uv.begin(), uv.end(), u.data());
                  return relax_tuple(I);
              },
              "u"_a, "t"_a, "dt"_a, "rate"_a, "E"_a.none(), "eta"_a.none(), "deta"_a.none(), "solver"_a = "auto", "tol"_a = 1e-14,
-             "maxiter"_a = 20, "conserved"_a = false, "reference"_a = "initial",
+             "maxiter"_a = 20, "conserved"_a = false, "reference"_a = "initial", "floor"_a = 64.0, "atol"_a = 0.0,
              "One relaxed step (RRK) in place, no limiter; the entropy and options as in ExplicitRK.step_relaxed.  "
              "Returns (gamma, iterations, converged, solver used, |r(gamma)|, dt e, message, target).")
         .def_prop_rw("relax_reference", [](const SSPRK &rk) { return relax_reference_get(rk.relaxation()); },
@@ -1145,7 +1147,7 @@ NB_MODULE(_femd, m)
         .def("step_relaxed",
              [](ImplicitRK &rk, Vec u, double t, double dt, nb::callable f, nb::handle M, nb::callable solve, nb::handle k0,
                 nb::handle E, nb::handle eta, nb::handle deta, const std::string &solver, double tol, int maxiter, bool conserved,
-                const std::string &reference) {
+                const std::string &reference, double floor, double atol) {
                  const std::size_t n = u.shape(0);
                  KOp Mop = as_operator(M, n);
                  std::vector<double> uv(u.data(), u.data() + n);
@@ -1165,14 +1167,14 @@ NB_MODULE(_femd, m)
                  Entropy H = make_entropy(E, eta, deta, n);
                  RelaxInfo I;
                  NewtonReport rep = rk.step_relaxed(uv, t, dt, residual, Mop, stage_solve, H,
-                                                    make_relax_options(solver, tol, maxiter, conserved, reference), I, K0);
+                                                    make_relax_options(solver, tol, maxiter, conserved, reference, floor, atol), I, K0);
                  if (rep.converged && I.converged) std::copy(uv.begin(), uv.end(), u.data());
                  return nb::make_tuple(rep.converged, rep.iterations, to_np(rep.residuals), to_np(rep.steps), rep.message,
                                        relax_tuple(I));
              },
              "u"_a, "t"_a, "dt"_a, "f"_a, "M"_a, "solve"_a, "k0"_a.none() = nb::none(), "E"_a.none() = nb::none(),
              "eta"_a.none() = nb::none(), "deta"_a.none() = nb::none(), "solver"_a = "auto", "tol"_a = 1e-14, "maxiter"_a = 20,
-             "conserved"_a = false, "reference"_a = "initial",
+             "conserved"_a = false, "reference"_a = "initial", "floor"_a = 64.0, "atol"_a = 0.0,
              "step() followed by the relaxation (RRK) of the converged stages: u <- u + gamma dt sum b_i K_i.  u is changed "
              "only when Newton converges and gamma is found.  Returns the tuple of step() with the relaxation tuple "
              "(gamma, iterations, converged, solver used, |r(gamma)|, dt e, message, target) appended.")

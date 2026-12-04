@@ -44,9 +44,7 @@ public:
         int e = V_->eval(x, k, buf_);
         const std::vector<int> &d = V_->element_dofs(e);
         int na = static_cast<int>(d.size());
-        Scalar s(0);
-        for (int kk = 0; kk < na; ++kk) s += c_[d[kk]] * buf_[k * na + kk];
-        return s;
+        return detail::field_sum(c_.data(), d.data(), &buf_[static_cast<std::size_t>(k) * na], na, k >= 1 && V_->sums_to_one(e));
     }
 
     /**
@@ -62,13 +60,9 @@ public:
         for (int e = 0; e < ne; ++e)
         {
             int nl = Q.nloc(e);
+            const bool diff = k >= 1 && Q.sums_to_one(e);      // a derivative: by differences of the coefficients
             for (int q = 0; q < nq; ++q)
-            {
-                const double *row = Q.basis_row(e, q, k);
-                Scalar s(0);
-                for (int kk = 0; kk < nl; ++kk) s += c_[Q.dof(e, kk)] * row[kk];
-                out[e * nq + q] = s;
-            }
+                out[e * nq + q] = detail::field_sum(c_.data(), Q.dofs(e), Q.basis_row(e, q, k), nl, diff);
         }
         return out;
     }

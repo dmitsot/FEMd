@@ -22,6 +22,7 @@
 
 #include "femd/fe/function_space.hpp"
 #include "femd/fe/lagrange_element.hpp"
+#include "femd/util/omp.hpp"      // FEMD_NO_FP_CONTRACT
 #include <vector>
 
 namespace femd {
@@ -66,8 +67,16 @@ public:
         raw_eval_ref(e, mesh().to_reference(e, x), nder, out);
     }
 
+    bool raw_partition_of_unity() const override { return true; }
+
     void raw_eval_ref(int e, double xi, int nder, double *out) const override
     {
+        // No fused multiply-adds here.  A derivative is the sum of the products L_j D_jl, and fusing
+        // rounds every product but the first exactly into the sum.  The derivatives of the p+1
+        // functions then sum to a rounding error that does not cancel on average, and the derivative
+        // of a constant field gets a bias that adds up over the steps of a time integration (as in
+        // ders_basis_funs for the splines).
+        FEMD_NO_FP_CONTRACT
         const int p = degree(), nl = p + 1;
         const double s = 2.0 / mesh().h(e);                 // d xi / dx
         const std::vector<double> &nd = elem_.refnodes();
@@ -118,6 +127,7 @@ private:
     /// differentiation matrix D_{jl} = L_l'(x_j) (row-major, nl x nl each).
     void build_tables()
     {
+        FEMD_NO_FP_CONTRACT                                  // the same D^m on every compiler
         const int p = degree(), nl = p + 1;
         const std::vector<double> &nd = elem_.refnodes();
         w_.assign(static_cast<std::size_t>(nl), 1.0);

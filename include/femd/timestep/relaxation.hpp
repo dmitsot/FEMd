@@ -111,6 +111,15 @@ struct RelaxOptions {
     RelaxReference reference = RelaxReference::Initial;   ///< aim at the running reference (initial) or at eta(u_n)
     double tol = 1e-14;              ///< stop when |gamma_{k+1} - gamma_k| <= tol max(1, |gamma|)
     int maxiter = 20;                ///< iterations of Newton or the secant method (Brent: 5 maxiter)
+    double floor = 64.0;             ///< the rounding level of r, in units of eps (|eta_ref| + |dt e|): once |r| is
+                                     ///< at or below it the iteration is taken to be in rounding noise and stops.
+                                     ///< Smaller: eta is brought closer to eta_ref, at more evaluations of eta; below
+                                     ///< the real rounding error of eta Newton and the secant method do not converge
+                                     ///< (Auto then falls back to Brent).  0: stop on tol alone.
+    double atol = 0.0;               ///< an absolute level added to the relative one: the iteration stops once
+                                     ///< |r| <= atol + floor eps (|eta_ref| + |dt e|), as in numpy's atol + rtol |b|.
+                                     ///< For an entropy near zero, where the relative level means nothing, or for
+                                     ///< a looser stop.  floor = 0 with atol > 0: an absolute test alone.
 };
 
 struct RelaxInfo {
@@ -329,6 +338,8 @@ public:
         if (opt.solver == RelaxSolver::Closed && !H.quadratic())
             throw std::invalid_argument("relaxation: the closed form needs a quadratic entropy");
         if (!(opt.tol > 0.0) || opt.maxiter < 1) throw std::invalid_argument("relaxation: tol must be > 0 and maxiter >= 1");
+        if (!(opt.floor >= 0.0) || !std::isfinite(opt.floor)) throw std::invalid_argument("relaxation: floor must be finite and >= 0");
+        if (!(opt.atol >= 0.0) || !std::isfinite(opt.atol)) throw std::invalid_argument("relaxation: atol must be finite and >= 0");
         H_ = &H; opt_ = opt; n_ = n; e_ = 0.0;
         d_.assign(n, 0.0);
     }
@@ -421,7 +432,7 @@ public:
             detail::RelaxRoot R;
             R.r = [&](double g) { trial(g); return eta(W_) - eta0 - g * dt * e; };
             if (deriv) R.dr = [&](double g) { trial(g); return dt * deta(W_, d_) - dt * e; };
-            R.floor = 64.0 * eps * (std::abs(eta0) + std::abs(dt * e));   // eta0 = eta_ref
+            R.floor = opt_.atol + opt_.floor * eps * (std::abs(eta0) + std::abs(dt * e));   // eta0 = eta_ref
             R.tol = opt_.tol;
             R.maxiter = opt_.maxiter;
             RelaxSolver m = opt_.solver;

@@ -68,6 +68,7 @@ public:
     }
 
     double raw_coordinate(int i) const override { return kv_.greville(i); }
+    bool raw_partition_of_unity() const override { return true; }
 
     /// @brief Greville abscissa of each ADAPTED function (== dof_coordinates()).
     std::vector<double> greville() const { return dof_coordinates(); }

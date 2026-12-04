@@ -452,8 +452,8 @@ class IRK(_Relaxed):
       M may be singular, as for Stokes and Navier-Stokes (no pressure block): use Radau IIA.
       irk.factorizations counts the sparse factorizations.
 
-    relax, relax_solver, relax_tol, relax_maxiter, relax_time, relax_conserved, relax_reference:
-      relaxation (RRK), as in ERK: the converged stages give u^{n+1} = u^n + gamma dt sum_i b_i K_i, with the entropy conserved
+    relax, relax_solver, relax_tol, relax_maxiter, relax_time, relax_conserved, relax_reference, relax_floor,
+    relax_atol: relaxation (RRK), as in ERK: the converged stages give u^{n+1} = u^n + gamma dt sum_i b_i K_i, with the entropy conserved
       or changed by exactly gamma dt sum_i b_i <eta'(U_i), K_i>, and t advanced by gamma dt.  With
       relax_conserved=True a conserved entropy returns to its reference value (the initial one by
       default, relax_reference) whatever the Newton tolerance left in the stages.  Not with boundary
@@ -474,7 +474,8 @@ class IRK(_Relaxed):
     def __init__(self, M, rhs, dt, method="gauss", stages=2, *, jacobian=None, unknown=None, time=None, t0=0.0,
                  left=None, right=None, dirichlet=None, newton="exact", tol=1e-12, rtol=0.0, xtol=1e-12, maxiter=20,
                  line_search=False, backend="Auto", refresh="auto", relax=None, relax_solver="auto", relax_tol=1e-14,
-                 relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial"):
+                 relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial",
+                 relax_floor=64.0, relax_atol=0.0):
         from . import Matrix, Form, ProductSpace, Transfer
         from .forms import Function
         if dirichlet is not None:
@@ -545,15 +546,16 @@ class IRK(_Relaxed):
                 self._to_V = lambda u: T @ u                                                             # noqa: E731
             self._Mact = Mform.action(self._hold)
             self._prolong = self.V.prolongate
-        self._init_relax(relax, unknown, relax_solver, relax_tol, relax_maxiter, relax_time, relax_conserved, relax_reference)
+        self._init_relax(relax, unknown, relax_solver, relax_tol, relax_maxiter, relax_time, relax_conserved, relax_reference,
+                         relax_floor, relax_atol)
 
-    def _init_relax(self, relax, unknown, solver, tol, maxiter, rtime, conserved, reference):
+    def _init_relax(self, relax, unknown, solver, tol, maxiter, rtime, conserved, reference, floor=64.0, atol=0.0):
         if relax is not None and self.lifted:
             raise ValueError("IRK: relaxation with boundary data is not supported (the entropy of u_g(t) + P c changes "
                              "with the data); relax a problem whose conditions are built into the space without data")
         self.relax, self.gamma, self.relax_info = relax, 1.0, None
         self._relax = None if relax is None else _Relax(relax, unknown, self.V, solver, tol, maxiter, rtime, conserved, "IRK",
-                                                        reference)
+                                                        reference, floor, atol)
         if self._relax is not None:
             self._relax.attach(self._core)
 
@@ -902,7 +904,8 @@ class _IRK2D(IRK):
     def __init__(self, M, rhs, dt, method="gauss", stages=2, *, jacobian=None, unknown=None, time=None, t0=0.0,
                  dirichlet=None, left=None, right=None, newton="simplified", tol=1e-12, rtol=0.0, xtol=1e-12, maxiter=20,
                  line_search=False, backend="Auto", refresh="auto", relax=None, relax_solver="auto", relax_tol=1e-14,
-                 relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial"):
+                 relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial",
+                 relax_floor=64.0, relax_atol=0.0):
         from . import Form
         from .sparse import SparseMatrix
         from .forms import Function
@@ -953,7 +956,8 @@ class _IRK2D(IRK):
                                     "lift's time derivative), not as an assembled SparseMatrix")
                 self._hold = Function(self.U, "_irk_lift_rate", _infer=False)
                 self._Mact = Mform.action(self._hold)
-        self._init_relax(relax, unknown, relax_solver, relax_tol, relax_maxiter, relax_time, relax_conserved, relax_reference)
+        self._init_relax(relax, unknown, relax_solver, relax_tol, relax_maxiter, relax_time, relax_conserved, relax_reference,
+                         relax_floor, relax_atol)
 
     # ---- the semi-discrete right-hand side in the coefficients c of V --------------------------
     def _full(self, t, c):
@@ -1131,14 +1135,15 @@ class SSPRK(_Relaxed):
     time: an fd.Constant in the forms, set to the time of each stage; t0 the initial time.
     unknown: which Function of the Forms is the unknown, when they have more than one.
     backend: the solver backend for M (Auto measures it).
-    relax, relax_solver, relax_tol, relax_maxiter, relax_time, relax_conserved, relax_reference:
-      relaxation (RRK), as in ERK, for order 2 or more and without a limiter (a limiter changes the
+    relax, relax_solver, relax_tol, relax_maxiter, relax_time, relax_conserved, relax_reference, relax_floor,
+    relax_atol: relaxation (RRK), as in ERK, for order 2 or more and without a limiter (a limiter changes the
       step after its stages).  rk.gamma and rk.relax_info report the last step,
       rk.relax_reference_value the reference value of the entropy."""
 
     def __init__(self, M, rhs, dt, order: int = 3, stages=None, *, limiter=None, unknown=None, time=None,
                  t0=0.0, backend="Auto", relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20,
-                 relax_time="idt", relax_conserved=False, relax_reference="initial"):
+                 relax_time="idt", relax_conserved=False, relax_reference="initial", relax_floor=64.0,
+                 relax_atol=0.0):
         from . import Matrix, Form
         from .sparse import SparseMatrix
         if isinstance(M, Form):
@@ -1173,7 +1178,8 @@ class SSPRK(_Relaxed):
                 raise ValueError("SSPRK: relaxation needs order 2 or more; forward Euler has only the root gamma = 0")
         self.relax, self.gamma, self.relax_info = relax, 1.0, None
         self._relax = None if relax is None else _Relax(relax, unknown, self.V, relax_solver, relax_tol, relax_maxiter,
-                                                        relax_time, relax_conserved, "SSPRK", relax_reference)
+                                                        relax_time, relax_conserved, "SSPRK", relax_reference, relax_floor,
+                                                        relax_atol)
         if self._relax is not None:
             self._relax.attach(self._core)
 
@@ -1305,13 +1311,18 @@ class _Relax:
     relax: a symmetric Matrix or SparseMatrix, or a constant rank-2 Form, E (eta = 1/2 u^T E u, applied
     in C++); a rank-0 Form in the unknown (its derivative by the complex step); a pair (eta, grad) of
     callables; or a callable eta alone, an entropy conserved by f.  E, eta, deta are what the C++
-    step_relaxed takes, options its (solver, tol, maxiter, conserved, reference).
+    step_relaxed takes, options its (solver, tol, maxiter, conserved, reference, floor, atol).
 
     reference: "initial" (the C++ relaxation keeps a running reference value of the entropy, eta(u)
     at the first relaxed step, and every step aims at it), "previous" (every step aims at eta(u_n)),
-    or a number, the reference value to start from (then as "initial")."""
+    or a number, the reference value to start from (then as "initial").
 
-    def __init__(self, relax, unknown, V, solver, tol, maxiter, rtime, conserved, who, reference="initial"):
+    floor: the rounding level of the relaxation equation r(gamma) = 0, in units of eps |eta_ref|.
+    The root solver stops once |r| is at or below it (RelaxOptions::floor).  atol: an absolute level
+    added to it (RelaxOptions::atol)."""
+
+    def __init__(self, relax, unknown, V, solver, tol, maxiter, rtime, conserved, who, reference="initial", floor=64.0,
+                 atol=0.0):
         from . import Matrix, Form
         from .sparse import SparseMatrix
         self.who = who
@@ -1334,6 +1345,16 @@ class _Relax:
             raise ValueError(f"{who}: relax_time must be 'idt' or 'fixed', got {rtime!r}")
         if not (float(tol) > 0) or int(maxiter) < 1:
             raise ValueError(f"{who}: relax_tol must be > 0 and relax_maxiter >= 1")
+        if isinstance(floor, bool) or not isinstance(floor, (int, float, np.integer, np.floating)):
+            raise TypeError(f"{who}: relax_floor must be a number, got {type(floor).__name__}")
+        if not (np.isfinite(floor) and float(floor) >= 0.0):
+            raise ValueError(f"{who}: relax_floor must be finite and >= 0, got {floor!r}")
+        self.floor = float(floor)
+        if isinstance(atol, bool) or not isinstance(atol, (int, float, np.integer, np.floating)):
+            raise TypeError(f"{who}: relax_atol must be a number, got {type(atol).__name__}")
+        if not (np.isfinite(atol) and float(atol) >= 0.0):
+            raise ValueError(f"{who}: relax_atol must be finite and >= 0, got {atol!r}")
+        self.atol = float(atol)
         self.solver, self.tol, self.maxiter, self.time = solver, float(tol), int(maxiter), rtime
         self.conserved = bool(conserved)
         self.E = self.eta = self.deta = None
@@ -1373,7 +1394,7 @@ class _Relax:
 
     @property
     def options(self):
-        return (self.solver, self.tol, self.maxiter, self.conserved, self.reference)
+        return (self.solver, self.tol, self.maxiter, self.conserved, self.reference, self.floor, self.atol)
 
     def attach(self, core):
         """Give the C++ stepper core its starting reference value, when one was given."""
@@ -1432,6 +1453,21 @@ class ERK(_Relaxed):
     relax_solver: the root of the relaxation equation, "auto" (closed form for a quadratic entropy,
       Newton when the derivative is known, else the secant method, Brent when they fail), "newton",
       "secant" or "brent".  relax_tol (on gamma) and relax_maxiter bound the iteration.
+    relax_floor: where the root solver stops, the rounding level of the relaxation equation in units
+      of eps |eta_ref| (64 by default): once the entropy is within relax_floor * eps * |eta_ref| of
+      its target, the iterates are taken to be in rounding noise and the best one is returned.  This
+      test, and not relax_tol, is the one that usually ends the iteration, since gamma is determined
+      only to about eps |eta| / dt^2.  A smaller value brings a conserved entropy closer to its
+      reference (4: within about 4 rounding units) at one or two more evaluations of the entropy per
+      step.  Below the rounding error of eta itself (values near 1) Newton and the secant method
+      often no longer converge: "auto" then falls back to Brent, which costs
+      many evaluations, and "newton" or "secant" raise.  0 stops on relax_tol alone.  Not used by the
+      closed form of a quadratic entropy.
+    relax_atol: an absolute level for the same test (0 by default), in the units of the entropy.  The
+      iteration stops once |r| <= relax_atol + relax_floor * eps * |eta_ref|, the absolute and the
+      relative tolerance added as in numpy.  Use it for an entropy whose reference value is zero or
+      very small, where the relative level means nothing, or to stop earlier.  relax_floor=0 with
+      relax_atol > 0 is an absolute test alone.
     relax_time: "idt" (default, t += gamma dt, the order of the method kept) or "fixed" (t += dt,
       the relaxation as a projection, one order lower).
     relax_conserved: True takes the entropy as conserved by f, so each step returns it to its
@@ -1451,7 +1487,8 @@ class ERK(_Relaxed):
 
     def __init__(self, M, rhs, dt, method="rk4", *, unknown=None, time=None, t0=0.0, backend="Auto",
                  solver_options=None, relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20,
-                 relax_time="idt", relax_conserved=False, relax_reference="initial"):
+                 relax_time="idt", relax_conserved=False, relax_reference="initial", relax_floor=64.0,
+                 relax_atol=0.0):
         from . import _femd as _C
         from . import Matrix, Form
         from .sparse import SparseMatrix
@@ -1520,7 +1557,8 @@ class ERK(_Relaxed):
             raise ValueError("ERK: relaxation needs a method of order 2 or more; forward Euler has only the root gamma = 0")
         self.relax, self.gamma, self.relax_info = relax, 1.0, None
         self._relax = None if relax is None else _Relax(relax, unknown, self.V, relax_solver, relax_tol, relax_maxiter,
-                                                        relax_time, relax_conserved, "ERK", relax_reference)
+                                                        relax_time, relax_conserved, "ERK", relax_reference, relax_floor,
+                                                        relax_atol)
         if self._relax is not None:
             self._relax.attach(self._rk)
 

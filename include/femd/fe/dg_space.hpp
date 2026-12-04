@@ -172,6 +172,9 @@ public:
 
     bool broken() const override { return true; }
 
+    /// The Lobatto (nodal) functions sum to one; the Legendre ones do not (P_0 alone is 1).
+    bool raw_partition_of_unity() const override { return basis_ == Basis::Lobatto; }
+
     void raw_eval(int e, double x, int nder, double *out) const override
     {
         raw_eval_ref(e, mesh().to_reference(e, x), nder, out);
