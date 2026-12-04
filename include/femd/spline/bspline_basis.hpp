@@ -11,6 +11,7 @@
 #ifndef FEMD_SPLINE_BSPLINE_BASIS_HPP
 #define FEMD_SPLINE_BSPLINE_BASIS_HPP
 
+#include "femd/util/omp.hpp"      // FEMD_NO_FP_CONTRACT
 #include <algorithm>
 #include <vector>
 
@@ -27,6 +28,11 @@ namespace femd {
  */
 inline void ders_basis_funs(const std::vector<double> &U, int i, double u, int p, int n, double *ders)
 {
+    // No fused multiply-adds here.  A derivative is a difference of products, d = a*x + a'*x', and
+    // fusing rounds one product and not the other.  The derivatives of the p+1 functions then sum
+    // to a rounding error of one sign instead of to zero on average, and the derivative of a
+    // constant field gets a bias that adds up over the steps of a time integration.
+    FEMD_NO_FP_CONTRACT
     const int P1 = p + 1;
     std::vector<double> ndu(static_cast<std::size_t>(P1) * P1), left(P1), right(P1);
     std::vector<double> a(2 * static_cast<std::size_t>(P1));
