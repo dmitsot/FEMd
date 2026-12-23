@@ -1,4 +1,4 @@
-"""Tensor products of two 1D spaces on a rectangle (EXPERIMENTAL).
+"""Tensor products of two 1D spaces on a rectangle.
 
     Vx = fd.SplineSpace(x, 3, bc="dirichlet")
     Vy = fd.SplineSpace(y, 3, bc="dirichlet")

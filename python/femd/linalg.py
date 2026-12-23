@@ -234,11 +234,11 @@ class Matrix:
         (backward error 1e-11) and falls back to the folded periodic LU with pivoting.  An explicit
         SymBand or SymCyclic raises on such a matrix instead of returning NaN.
         Circulant is the FFT solver: periodic space, uniform grid, constant coefficients, FFTW linked.
-        Sine ('dst') and Cosine ('dct') are the transform solvers for a non-periodic space (EXPERIMENTAL):
+        Sine ('dst') and Cosine ('dct') are the transform solvers for a non-periodic space:
         a symmetric matrix that is Toeplitz away from its ends (uniform grid, constant coefficients,
         splines or P1 elements), inverted by DST-I or DCT-II and a small correction for the ends.
         Sine suits Dirichlet ends and any matrix with a stiffness part, Cosine free ends with a mass part.
-        'fft' picks the transform solver from the space (EXPERIMENTAL): Circulant when it is periodic,
+        'fft' picks the transform solver from the space: Circulant when it is periodic,
         Sine when an end has a Dirichlet condition, otherwise Cosine, and Sine again when Cosine
         cannot invert the stencil (a pure stiffness matrix).  S.backend tells which one was taken."""
         if isinstance(backend, str) and not self.periodic and backend.strip().lower() == "fft":

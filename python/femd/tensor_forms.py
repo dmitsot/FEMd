@@ -1,4 +1,4 @@
-"""Functions, forms, boundary data, time stepping and output on tensor-product spaces (EXPERIMENTAL).
+"""Functions, forms, boundary data, time stepping and output on tensor-product spaces.
 
     W = fd.TensorSpace(Vx, Vy)
     u, v = fd.TrialFunction(W), fd.TestFunction(W)

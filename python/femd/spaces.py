@@ -391,7 +391,7 @@ class SplineSpace(_SpaceMixin, _C.SplineSpace):
         u'' = 0 for a cubic).  They hold for a solution that continues across the end by reflection, as
         at a wall, and they keep the optimal order for such a solution.  On a uniform mesh the matrices
         of these spaces are diagonalized by sine and cosine transforms, so the tensor-product solvers
-        are direct (EXPERIMENTAL).
+        are direct.
     continuity: global continuity k in [0, p-1] (default None, meaning p-1).
     continuity_at: {interior node index: k} overrides, k in [0, p-1].
     left, right: the data of the conditions built in at each end (as in V.lift), for instance

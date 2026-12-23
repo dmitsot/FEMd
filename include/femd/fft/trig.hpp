@@ -1,5 +1,5 @@
 //
-//  trig.hpp  --  discrete sine and cosine transforms (EXPERIMENTAL).
+//  trig.hpp  --  discrete sine and cosine transforms.
 //
 //  The three real transforms the sine and cosine solver backends need, unnormalized and with
 //  FFTW's conventions (the same as scipy.fft's dst and dct with norm=None):

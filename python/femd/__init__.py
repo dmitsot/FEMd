@@ -76,8 +76,8 @@ from .forms import (TestFunction, TrialFunction, Function, ProductFunction, Test
                     transpose, sym, skew, tr, Identity, nabla_grad)
 from .spaces import (Robin, Derivative, SplineSpace, LagrangeSpace, DGSpace, FunctionSpace, ProductSpace,  # noqa: E402,F401
                      _SpaceMixin, _bcspec, _one_bc, _integer, _mesh, _space_of)
-from .tensor_forms import TensorFunction, TensorForm, TensorERK, write_vtr  # noqa: E402,F401  (EXPERIMENTAL)
-from .tensor import (TensorSpace, KroneckerOperator, KroneckerSolver,  # noqa: E402,F401  (EXPERIMENTAL)
+from .tensor_forms import TensorFunction, TensorForm, TensorERK, write_vtr  # noqa: E402,F401
+from .tensor import (TensorSpace, KroneckerOperator, KroneckerSolver,  # noqa: E402,F401
                      VariableOperator, VariableSolver)
 from .linalg import (LinearSolver, MatrixInfo, Matrix, RectMatrix, block, solve,  # noqa: E402
                      assemble, assemble_vector, assemble_block_vector, assemble_scalar)

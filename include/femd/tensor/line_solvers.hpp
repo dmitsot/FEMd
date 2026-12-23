@@ -1,5 +1,5 @@
 //
-//  line_solvers.hpp  --  the 1D pieces of the exact solvers of a Kronecker operator (EXPERIMENTAL)
+//  line_solvers.hpp  --  the 1D pieces of the exact solvers of a Kronecker operator
 //
 //      A = sum_t c_t  Ax_t (x) Ay_t
 //

@@ -1,6 +1,6 @@
 //
 //  trig_solver.hpp  --  sine and cosine transform solvers for banded matrices that are Toeplitz
-//  away from the two ends (EXPERIMENTAL).
+//  away from the two ends.
 //
 //  A symmetric matrix A assembled from a constant-coefficient form on a uniform grid with a
 //  shift-invariant basis (smooth splines, P1 elements) has the same stencil t_{-p..p} in every

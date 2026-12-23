@@ -1,5 +1,5 @@
 //
-//  tensor_space.hpp  --  tensor products of two 1D spaces on a rectangle (EXPERIMENTAL).
+//  tensor_space.hpp  --  tensor products of two 1D spaces on a rectangle.
 //
 //  W = Vx (x) Vy with basis functions phi_i(x) psi_j(y), i < nx = dim Vx, j < ny = dim Vy.  The
 //  boundary conditions are those built into the two 1D spaces, so each side of the rectangle has

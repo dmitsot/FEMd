@@ -8,6 +8,7 @@
 
 - **1D.** B-splines of any degree and continuity, Lagrange and DG elements. Dirichlet, Neumann, clamped, periodic and Robin conditions are built into the basis. Banded, cyclic and FFT solvers.
 - **2D.** A Delaunay mesh generator with a guaranteed minimum angle, holes, markers, local refinement and coarsening, structured meshes and Gmsh import. Continuous $P_k$ elements on triangles and $Q_k$ on quadrilaterals of any degree, vector and mixed spaces (Stokes, Navier-Stokes), Raviart-Thomas, Nédélec and DG elements. Dirichlet, natural, periodic and slip conditions. VTK output for ParaView.
+- **Tensor products.** Tensor-product spaces on rectangles with B-splines or Lagrange elements of any degree in each direction, built from two 1D spaces with their own grids and end conditions. No matrix is assembled in 2D, and problems with constant coefficients are solved by fast transforms and banded solves along the grid lines.
 - **Solvers.** Symbolic Jacobians, sparse Cholesky, pivoting $LDL^T$ and LU, CG, GMRES and LGMRES with preconditioners, Newton and Newton-Krylov, implicit and explicit Runge-Kutta, SSP methods with limiters, and sparse eigenvalue solvers. Optional OpenMP.
 
 ## Installation
@@ -83,6 +84,10 @@ The notebooks in [`examples/`](examples) run as they are after installation.
 | [example18](examples/example18.ipynb) | the Bona-Smith system in 2D with OpenMP, the solitary wave of `example4` in the channel of `example6`, the third derivative $c\,\nabla\Delta\eta$ through the discrete Laplacian $(\Delta_h\eta, \phi) = -(\nabla\eta, \nabla\phi)$, RK4 with a Python right-hand side |
 | [example19](examples/example19.ipynb) | the KdV equation with periodic cubic splines and OpenMP, the solitary wave, `D(u, 2)` on splines, the Gauss method with two stages (`fd.IRK`, Newton with the exact Jacobian), the three invariants |
 | [example20](examples/example20.ipynb) | the mesh functions one at a time on an L-shaped domain with a hole: refining in a region, to a size $h(x, y)$ and towards a reentrant corner, `fd.optimize`, and cutting off very sharp corners |
+| [example21](examples/example21.ipynb) | the Laplace equation on a square with tensor products of cubic splines (`fd.TensorSpace`), how the ends of the 1D spaces give the conditions on the four sides, boundary values given to `fd.solve` |
+| [example22](examples/example22.ipynb) | the Poisson equation with the operators of a tensor-product space, the stiffness matrix as a sum of Kronecker products, the direct solver, convergence rates for splines of degree 1 to 3 and a nonlinear term |
+| [example23](examples/example23.ipynb) | the BBM-BBM system in a square basin with walls, tensor-product cubic splines and RK4 (`fd.ERK`), waves reflected by the walls, conservation of mass and energy |
+| [example24](examples/example24.ipynb) | the boundaries of 2D meshes and their markers: how `fd.triangulate` numbers the sides and the holes, `edge_markers` and `remark`, and Dirichlet, Neumann and Robin conditions by marker |
 
 ## Documentation
 
@@ -124,4 +129,4 @@ FEMd is free software: you can redistribute it and/or modify it under the terms 
 
 ## Author
 
-FEMd was designed and developed by D. Mitsotakis (Victoria University of Wellington). The Delaunay mesh generator was developed in collaboration with T. Katsaounis.
+FEMd was designed and developed by D. Mitsotakis (Victoria University of Wellington). The first version of the Delaunay mesh generator was developed in C in collaboration with T. Katsaounis.

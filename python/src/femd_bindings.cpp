@@ -1591,7 +1591,7 @@ NB_MODULE(_femd, m)
     m.def("repeated_cells_count", []() { return detail::repeated_cells_count(); },
           "How many matrix terms were assembled through the repeated-cell path so far (for the tests).");
 
-    // ---- tensor products of 1D spaces (EXPERIMENTAL) ---------------------------------------------
+    // ---- tensor products of 1D spaces ------------------------------------------------------------
     {
         auto need = [](const DArr &a, std::size_t n, const char *what) {
             if (a.shape(0) != n) throw std::invalid_argument(std::string(what) + ": expected " + std::to_string(n) + " values, got " + std::to_string(a.shape(0)));

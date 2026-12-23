@@ -10,7 +10,7 @@ On a rectangle FEMd also has tensor-product spaces, built from two one-dimension
 
 Both dimensions share the same form language, with symbolic Jacobians for nonlinear problems. The solvers include sparse direct factorizations, preconditioned Krylov methods (CG, GMRES and LGMRES), Newton and Newton-Krylov iterations, implicit and explicit Runge-Kutta time steppers, and sparse eigenvalue solvers. Any other scheme can be built from the same pieces. OpenMP parallelism is optional.
 
-FEMd was designed and developed by D. Mitsotakis. The Delaunay mesh generator was developed in collaboration with T. Katsaounis. The code has been tested and used by the developer only on macOS.
+FEMd was designed and developed by D. Mitsotakis. The first version of the Delaunay mesh generator was developed in C in collaboration with T. Katsaounis. The code has been tested and used by the developer only on macOS.
 
 **How to cite.** If you use FEMd in your work, please cite the technical report, D. Mitsotakis, *FEMd: a finite element library*, 2026, [doi:10.5281/zenodo.23289708](https://doi.org/10.5281/zenodo.23289708), and the software, [doi:10.5281/zenodo.23289658](https://doi.org/10.5281/zenodo.23289658). The second DOI always points to the latest release, and each release has a DOI of its own on that page.
 
