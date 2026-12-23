@@ -1,10 +1,12 @@
-# FEMd 0.9 manual
+# FEMd 1.0 manual
 
-FEMd is a Finite Element Library for problems in one and two space dimensions designed to run simulations efficiently on modern personal computers. Its core is header-only C++17 and is used from Python through bindings. The user provides a domain, a polynomial degree and boundary conditions, writes the equations in weak form using inner products, and FEMd does the rest. The design follows the FEniCS project, so users familiar with FEniCS will find the form language and the workflow familiar.
+FEMd is a Finite Element Library for problems in one and two space dimensions, designed to run simulations efficiently on modern personal computers. Its core is header-only C++17 and is used from Python through bindings. The user provides a domain, a polynomial degree and boundary conditions, writes the equations in weak form using inner products, and FEMd does the rest. The design follows the FEniCS project, so FEniCS users will find the form language and the workflow familiar.
 
 In one dimension the basis functions can be B-splines of any degree and continuity, classical Lagrange elements or discontinuous (DG) elements. Boundary conditions such as Dirichlet, Neumann, clamped, periodic and Robin are built into the basis, and banded, cyclic and FFT solvers exploit the structure of the resulting matrices.
 
 In two dimensions FEMd generates its own meshes. The triangular mesh generator produces Delaunay meshes with a guaranteed minimum angle, holes and boundary markers, and a mesh can be refined locally, smoothed or coarsened. Structured and mapped meshes of triangles or quadrilaterals are also available, and meshes can be imported from Gmsh. On these meshes FEMd provides continuous $P_k$ elements on triangles and $Q_k$ elements on quadrilaterals of any degree. It also provides vector-valued and mixed spaces for systems such as the Stokes and Navier-Stokes equations, and Raviart-Thomas, Nédélec and discontinuous Galerkin elements for mixed methods, electromagnetics and conservation laws. The boundary conditions in 2D are Dirichlet, natural, periodic and slip. Solutions can be written to VTK files for visualization in ParaView.
+
+On a rectangle FEMd also has tensor-product spaces, built from two one-dimensional spaces, with B-splines or Lagrange elements in each direction. Their matrices are never assembled in two dimensions, and problems with constant coefficients are solved exactly by transforms and banded solves along the lines of the grid ([Section 13](#13-tensor-product-spaces-on-rectangles)).
 
 Both dimensions share the same form language, with symbolic Jacobians for nonlinear problems. The solvers include sparse direct factorizations, preconditioned Krylov methods (CG, GMRES and LGMRES), Newton and Newton-Krylov iterations, implicit and explicit Runge-Kutta time steppers, and sparse eigenvalue solvers. Any other scheme can be built from the same pieces. OpenMP parallelism is optional.
 
@@ -28,9 +30,11 @@ cd FEMd
 pip install .                      # builds the C++ extension, installs `femd`
 ```
 
-Run `pip install .` again after changing anything under `include/`, `python/src/` or `python/femd/`. Editing your own scripts or the examples needs nothing. `pip` installs into the Python it belongs to, so run it from the environment your notebook kernel uses, then restart the kernel.
+Run `pip install .` again after changing anything under `include/`, `python/src/` or `python/femd/`. Editing your own scripts or the examples needs no reinstall. `pip` installs into the Python it belongs to, so run it from the environment your notebook kernel uses, then restart the kernel.
 
 `fd.__version__` gives the installed version, for example `python -c "import femd; print(femd.__version__)"`. The C++ header `femd/version.hpp` has the same number as `FEMD_VERSION`.
+
+**Rounding on different compilers.** A compiler may merge a product and the addition that follows it into one fused operation, which rounds once instead of twice. Clang and GCC both do so where the processor has the instruction, as on Apple silicon. In the kernels where the rounding decides a property that the library promises, such as the derivative of a constant being exactly zero or a conserved mass staying at rounding level ([Section 7.7](#77-tolerances-round-off-and-conservation)), FEMd keeps the products apart on both compilers, so these results agree between them. Elsewhere the last bits of a result can differ from one compiler or machine to another. With GCC, `pip install . -C cmake.define.FEMD_STRICT_FP=ON` builds the whole library without fused operations. It is not the default, because the sparse factorizations are slower without them.
 
 ### 1.1 OpenMP
 
@@ -53,10 +57,14 @@ OpenMP speeds up both 1D and 2D computations.
 | assembly in 1D and 2D, quadrature tables | elements (or cells) × quadrature points > 4096 | cubic splines with 5 points, above about 820 elements. $P_2$ triangles, above about 600 cells |
 | evaluation and location at points | points > 4096 | `u.at` at 5000 points |
 | matrix-vector products, sums and products of matrices, sparsity patterns | rows > 4096 | a matrix of dimension 5000 |
-| GMRES and LGMRES | unknowns > 4096 | |
-| the vector updates and inner products of CG | unknowns > $2^{20}$, about $10^6$ | the matrix-vector product of CG goes parallel from 4096 rows |
+| GMRES and LGMRES | unknowns > 4096 | their inner products are ordered sums, so the iterates are the same for any number of threads |
+| the Arnoldi vectors of `fd.eigs` | unknowns > 4096 | |
+| several right-hand sides of a banded solver, `S.solve(B)` | unknowns × (columns - 1) > 4096 | an array with 8 columns for a 1D matrix of dimension 1000 |
+| the operators, load vectors, point values and solvers of a tensor-product space ([Section 13](#13-tensor-product-spaces-on-rectangles)) | unknowns, or quadrature points, of the rectangle > 4096 | the lines of one direction are transformed or solved in parallel, with the same bits for any number of threads |
+| the vector updates and inner products of CG, and the vector updates of `fd.ERK`, `fd.SSPRK` and `fd.IRK` | unknowns > $2^{20}$, about $10^6$ | the matrix-vector product of CG goes parallel from 4096 rows |
 | the solves with the sparse Cholesky factor | unknowns > 8192 | the mass solve of each explicit Runge-Kutta stage |
 | the sparse Cholesky factorization | unknowns > 8192 | the factorization of a mass matrix |
+| the sparse LU factorization and its solves | unknowns > 8192 | a Navier-Stokes Jacobian |
 | the pivoting $LDL^T$ factorization and its solves | unknowns > 8192 | a Stokes or Helmholtz matrix |
 
 `fd.set_num_threads(k)` sets how many threads a parallel loop uses. It does not change the threshold, which is fixed when the library is built. To change it, rebuild with the new value, for example 2048:
@@ -75,7 +83,7 @@ The solves with a sparse Cholesky factor, $L y = b$ and $L^T x = y$, are sequent
 
 The solves with the sparse LU factors run in parallel the same way. They use the elimination tree of the pattern of $L + U$, which holds the dependencies of both sweeps whatever pivots were taken. The top of the tree is swept by rows in blocks, and the rows of a block gather their entries in parallel.
 
-The multifrontal LU factorization also runs in parallel. Independent subtrees of its supernodal tree are factored concurrently, and the dense updates of the top fronts are shared between the threads. The factors are the same for any number of threads. The sparse Cholesky factorization runs in parallel the same way, with the same factor for any number of threads. A new factorization also finds the stored zeros, builds the graph of its ordering and analyses the pattern in parallel, with the same result for any number of threads. The minimum degree elimination itself is sequential. The pivoting $LDL^T$ factorization and its solves run in parallel the same way. Each front's pivots are chosen by one thread, so the pivots, the factor and the solution are the same for any number of threads.
+The multifrontal LU factorization also runs in parallel. Independent subtrees of its supernodal tree are factored concurrently, and the dense updates of the top fronts are shared between the threads. The factors are the same for any number of threads. The sparse Cholesky factorization runs in parallel the same way, with the same factor for any number of threads. A new factorization also finds the stored zeros, builds the graph of its ordering and analyzes the pattern in parallel, with the same result for any number of threads. The minimum degree elimination itself is sequential. The pivoting $LDL^T$ factorization and its solves run in parallel the same way. Each front's pivots are chosen by one thread, so the pivots, the factor and the solution are the same for any number of threads.
 
 Two things to know.
 
@@ -126,7 +134,7 @@ The coefficients of a spline Function are **not** point values. `V.dof_coordinat
 
 Classical $C^0$ nodal elements. Coefficients **are** the values at the nodes `V.nodes()`, so `u.interpolate(f)` is just `f` at the nodes. `left=` and `right=` give the values of the boundary conditions built in at the two ends, zero by default ([Section 4](#4-boundary-conditions)).
 
-The nodes of each element are $p+1$ equally spaced points by default. `nodes="lobatto"` puts them at the $p+1$ Gauss-Lobatto points instead. Use `nodes="lobatto"` from about $p = 5$. The space, and so the Galerkin solution, is the same either way. Only the basis differs, and for $p \le 2$ the two node sets coincide. The equispaced basis interpolates badly at high degree and leads to worse conditioned matrices. The same option exists on 2D meshes ([Section 11.1](#111-p_k-elements-on-triangles)).
+The nodes of each element are $p+1$ equally spaced points by default. `nodes="lobatto"` puts them at the $p+1$ Gauss-Lobatto points instead. Use `nodes="lobatto"` from about $p = 5$. The space, and so the Galerkin solution, is the same either way. Only the basis differs, and for $p \le 2$ the two node sets coincide. The equispaced basis interpolates badly at high degree and leads to worse-conditioned matrices. The same option exists on 2D meshes ([Section 11.1](#111-p_k-elements-on-triangles)).
 
 Derivatives of any order, `u(x, k)`, are the exact derivatives of the basis functions in each element. A form on this $C^0$ space takes only `D(u, 1)` ([Section 6.5](#65-higher-derivatives)).
 
@@ -158,7 +166,9 @@ W.mesh.is_uniform                    # False
 [W.mesh.h(e) for e in range(4)]      # [0.1, 0.2, 0.3, 0.4]
 ```
 
-Uniformity matters only for the FFT solver backend, which needs equal elements on a periodic grid.
+Uniformity matters for the transform solver backends of [Section 7](#7-solving) and for the transform solvers of tensor-product spaces ([Section 13.2](#132-solvers)), which need equal elements.
+
+**Grids that are uniform to rounding.** When every grid point is $a + i\,(b - a)/n$ up to the rounding of the coordinates, as for a grid from `np.linspace`, `V.mesh.is_uniform_to_rounding` is `True` and the space uses the single width $(b - a)/n$ for every element. The basis functions are then tabulated once for each kind of cell and the table is repeated, where a kind is a knot pattern together with its adaptation to the end conditions. Cubic splines with Dirichlet ends have 7 kinds at any number of cells. The interior rows of a matrix with constant coefficients are equal to the last bit, a periodic one is circulant to rounding, and the assembly of such a matrix computes one element matrix for a whole run of equal cells. The result is the matrix of element-by-element assembly, bit for bit. A coefficient that varies from cell to cell is integrated cell by cell as before.
 
 ### 3.5 `ProductSpace(*fields)`
 
@@ -209,6 +219,8 @@ bc=("dirichlet", "neumann")            # per end
 bc=("free", fd.Robin(1.0, 0.5))        # left natural, right: u + 0.5 u' = 0 built in
 bc="clamped"                           # u = u' = 0
 bc=fd.Derivative(2)                    # u'' = 0 built in
+bc="even"                              # splines: reflection at a wall, the odd derivatives vanish
+bc=("odd", "free")                     # splines: the even derivatives vanish at the left end
 bc="periodic"
 ```
 
@@ -239,7 +251,9 @@ uh = fd.solve(a, L)                    # the value comes from the space, and is 
 
 A value at an end with nothing built in raises `ValueError` when the space is made. With a derivative condition (Neumann, Robin, `Derivative`) and nonzero data, the data must also appear in the boundary term of the weak form ([Section 4.1](#41-lifting-step-by-step)).
 
-Given to the space, as here, the values are used by every `fd.solve`, `fd.newton` and `fd.IRK` on it and by `V.lift()`, so they are written once. Given to a call instead, `fd.solve(a, L, left=1.0)`, they apply to that call only. They replace all the data of the space, so an end the call leaves out gets zero data. `V.boundary_data` shows what the space holds. A callable of $t$ is data in time for `fd.IRK` ([Section 7.6](#76-implicit-runge-kutta-time-stepping-and-algebraic-systems)). With data, the unknown of `fd.newton` and `fd.IRK` is a Function of `V.unconstrained`, which can hold them.
+**Reflection conditions.** `"even"` and `"odd"` are conditions of a `SplineSpace` for a solution that continues across the end by reflection, as at a wall. `"even"` (also `"symmetric"`) builds in $u^{(m)} = 0$ for every odd $m$ below the degree, and `"odd"` (also `"antisymmetric"`) for every even $m$ below the degree, the value included. For cubic splines these are $u' = 0$, and $u = u'' = 0$. A solution with that symmetry is approximated at the optimal order. A solution without it is not, since the extra conditions do not hold for it. For cubics `"even"` is the space of `"neumann"`, and for quadratics `"odd"` is the space of `"dirichlet"`. They are meant with zero data, and each end may have its own, as in `("even", "odd")`. Since they impose conditions on derivatives strongly, the warning of [Section 6.8](#68-the-strong-versus-natural-warning) appears when such a space is used with a second-order operator, and here that is intended. On a uniform grid the matrices of these spaces are diagonalized by sine and cosine transforms up to a change of a few functions next to each end, which the solvers of tensor-product spaces use ([Section 13.2](#132-solvers)).
+
+**Where the data are given.** Boundary values given to the space are used by every `fd.solve`, `fd.newton` and `fd.IRK` on it and by `V.lift()`, so they are written once. Values given to a call instead, `fd.solve(a, L, left=1.0)`, apply to that call only. They replace all the data of the space, so an end the call leaves out gets zero data. `V.boundary_data` shows what the space holds. A callable of $t$ is data in time for `fd.IRK` ([Section 7.6](#76-implicit-runge-kutta-time-stepping-and-algebraic-systems)). With data, the unknown of `fd.newton` and `fd.IRK` is a Function of `V.unconstrained`, which can hold them.
 
 ### 4.1 Lifting, step by step
 
@@ -269,15 +283,17 @@ u.copy()
 u.project_to(W), u.interpolate_to(W)   # a new Function in another space W (Section 5.4)
 ```
 
+`u(x)` returns an array, even for a single point. A point outside the grid raises `IndexError`.
+
 `u.project(f)` and `u.interpolate(f)` take a callable `f(x)`, a number, or an expression in `fd.x`, numbers, Constants and Functions. In `u.interpolate(fd.sin(np.pi*fd.x) + v**2 + fd.D(v, 1))` the Function `v` may live on another grid, and it is evaluated at the dof coordinates of `u`. Test and trial functions are not allowed. `u.interpolate` also takes an array of values at `V.dof_coordinates()`. `u.project(f, npts)` takes an array of values at `V.cache(npts).nodes()`, with `npts = V.degree + 2` by default.
 
 ### 5.1 What `u.vector` is
 
-`u.vector` holds the coefficients $c_j$ of the expansion Assigning to it, `u.vector = a`, keeps the array `a` as it is and checks that it is one-dimensional with `V.dim` entries.
+`u.vector` holds the coefficients $c_j$ of the expansion
 
 $$u_h(x) = \sum_{j=0}^{\dim V - 1} c_j\, N_j(x),$$
 
-one entry per degree of freedom, indexed exactly as the rows and columns of every matrix on `V`. It is what a solve returns and what a form reads.
+one entry per degree of freedom, indexed exactly as the rows and columns of every matrix on `V`. It is what a solve returns and what a form reads. Assigning to it, `u.vector = a`, keeps the array `a` as it is and checks that it is one-dimensional with `V.dim` entries.
 
 Whether a coefficient is a *value* depends on the family.
 
@@ -529,9 +545,11 @@ When a field of a `ProductSpace` is discontinuous, its half-bandwidth covers the
 
 ```python
 solve = A.solver()                     # Auto: chosen from the structure of the matrix (below)
-solve = A.solver("fft")                # Circulant: periodic, uniform, constant coefficients
-solve = A.solver("dense")              # pivoted LU, the oracle
+solve = A.solver("fft")                # a transform backend: Circulant when periodic, else Sine or Cosine (below)
+solve = A.solver("dst")                # Sine, also "sine". "dct" or "cosine" is Cosine
+solve = A.solver("dense")              # pivoted dense LU, for checks
 k = solve.solve(b)                     # a Function in A's space
+X = solve.solve(B)                     # B of shape (n, k): k right-hand sides, an (n, k) array
 solve.solve(b, into=k)                 # write into an existing Function
 solve.solve(b, lift=ug)                # V.prolongate(c) + ug, Section 4.1
 y = A @ x                              # banded matvec, a Function in A's space
@@ -547,6 +565,7 @@ A.tocsr()                              # scipy.sparse, for anything else
 | `Band` | none (no pivoting, fine for diffusion and mass terms) | $O(Np)$ |
 | `SymCyclic`, `Cyclic` | periodic space | $O(Np)$ |
 | `Circulant` | periodic, uniform grid, constant coefficients, FFTW | $O(N\log N)$ |
+| `Sine`, `Cosine` | not periodic, symmetric, uniform grid, constant coefficients, a basis with one function per cell (splines, $P_1$) | $O(N\log N)$ |
 | `Dense` | none | $O(N^3)$ factor |
 
 `Auto` chooses a backend from the structure of the assembled matrix rather than from the space. Entries below $10^{-14}$ times the largest entry count as zero, so the quadrature round-off of an orthogonal basis is not mistaken for structure. Then
@@ -559,7 +578,13 @@ The banded backends factor the band the entries reach, not the band the space re
 
 **Matrices that are not positive definite.** `Auto` factors at once. A symmetric matrix that is not positive definite, such as the Helmholtz operator $-u'' - k^2 u$ or a boundary term of the unstable sign, is refused by the Cholesky and solved by a banded LU with partial pivoting instead. A pivot-free `Band` LU that meets a zero pivot is redone with pivoting too. `solve.pivoted` tells whether that happened. With periodic corners the fallback is a pivoted LU too, and `solve.backend` is then `Cyclic`. An explicit `SymBand` or `SymCyclic` raises an error on such a matrix instead of returning NaN.
 
-**The FFT backend checks the matrix first.** `A.solver("fft")` computes how far the matrix is from the circulant generated by its first column and refuses it above a relative defect of $10^{-10}$, since the FFT would otherwise invert a different matrix. The refusal names the cause: a non-uniform grid (with the range of element widths), periodic Lagrange of degree 2 or more, splines with reduced continuity or `continuity_at`, a coefficient that varies in $x$, or a coupled `ProductSpace`. Round-off in a uniform grid passes. Only the check for a periodic space comes before it, and the check for FFTW after it. `A.is_circulant()` and `fd.has_fftw()` tell you whether `Circulant` will work. `A.symbol()` gives the eigenvalues of a circulant operator, the discrete dispersion relation, without needing FFTW (it uses FEMd's own FFT, `util/fft.hpp`).
+**The FFT backend checks the matrix first.** On a periodic space `A.solver("fft")`, the same as `"circulant"`, computes how far the matrix is from the circulant generated by its first column and refuses it above a relative defect of $10^{-10}$, since the FFT would otherwise invert a different matrix. The refusal names the cause: a non-uniform grid (with the range of element widths), periodic Lagrange of degree 2 or more, splines with reduced continuity or `continuity_at`, a coefficient that varies in $x$, or a coupled `ProductSpace`. Round-off in a uniform grid passes. Only the check for a periodic space comes before it, and the check for FFTW after it. `A.is_circulant()` and `fd.has_fftw()` tell you whether `Circulant` will work. `A.symbol()` gives the eigenvalues of a circulant operator, the discrete dispersion relation, without needing FFTW (it uses FEMd's own FFT, `util/fft.hpp`).
+
+**Sine and cosine backends.** On a space that is not periodic, a symmetric matrix with constant coefficients on a uniform grid has the same stencil in every interior row. It differs from a matrix that a sine or a cosine transform diagonalizes only in a few rows and columns at its two ends. `A.solver("dst")`, the same as `"sine"`, and `A.solver("dct")`, the same as `"cosine"`, solve with two transforms and a small correction for the ends by the Sherman-Morrison-Woodbury formula. Any combination of Dirichlet, free, clamped, Robin and reflection ends works, since everything is measured from the entries of the matrix. On such a space `"fft"` takes `Sine` when an end has a Dirichlet, clamped or odd condition and `Cosine` otherwise, and `solve.backend` tells which. Both are exact for either kind of end, and the matching choice keeps the correction well conditioned. `"circulant"` is the periodic backend alone and refuses a space that is not periodic.
+
+The basis must have one function per cell, so splines of any degree and $P_1$ elements qualify. Lagrange elements of degree 2 or more, a graded grid, a variable coefficient and a nonsymmetric matrix are refused, with the cause in the message. So is a matrix with fewer than $8p + 6$ unknowns, where $p$ is its half-bandwidth (30 for cubic splines). A pure stiffness matrix with free ends is singular and is refused as well. The two backends need no FFTW, and `Auto` never picks them. In one dimension the banded Cholesky is the faster solver. These backends are the kernel of the solvers of tensor-product spaces ([Section 13.2](#132-solvers)). `solve.refine` is the number of steps of iterative refinement per solve. It is chosen when the solver is built so that the backward error is at rounding level, and it is 0 on a grid that is uniform to rounding. `solve.trig_info()` returns the stencil, the eigenvalues, the sizes of the two end blocks, the defect from the stencil and the backward error.
+
+**Several right-hand sides.** `solve.solve(B)` with an array of shape $(n, k)$ solves for its $k$ columns and returns an $(n, k)$ array. The columns are solved in parallel, each with the bits of the single solve. `into=` and `lift=` need one right-hand side. The solvers of a `SparseMatrix` on a 2D mesh take such an array too.
 
 A singular system, for instance a coupled periodic problem whose operator annihilates $(c, -c)$, gives garbage from every backend. Well-posedness is the user's to check. The direct solvers do say when it shows: `solve` gives a `RuntimeWarning` when the solution is not finite, or so large that $\|A\|_1 \|x\|_\infty > 10^{14} \|b\|_\infty$. That ratio is at most about the condition number, so a well-posed problem does not reach it, while a pure Neumann problem, a missing boundary condition or a pressure that is not pinned does. The solves inside `fd.newton`, `fd.IRK` and `fd.eigs` are not checked, as those report a singular matrix themselves.
 
@@ -598,7 +623,7 @@ Each iteration of `fd.newton` does four things.
 
 It stops when $\|R\| \le \max(\text{tol}, \text{rtol}\,\|R(u_0)\|)$, with $\|\cdot\|$ the Euclidean norm of the residual vector.
 
-**Complex-step Newton, without forming the Jacobian.** With `linear="gmres"` (or `"lgmres"`) and `jv="complex-step"`, step 2 is skipped. Each Newton system is solved by GMRES, which needs only products $J v$, and each product is one evaluation of the residual at a complex field, $J v = \mathrm{Im}\, R(u + i h v)/h$ with $h = 10^{-20}$, exact to rounding since nothing is subtracted. The method and its convergence are analysed in D. Mitsotakis, *The complex-step Newton method and its convergence*, Numerische Mathematik 157 (2025) 993–1021, [doi:10.1007/s00211-025-01471-w](https://doi.org/10.1007/s00211-025-01471-w). With `precond=None` no Jacobian matrix is formed at all. The default, `precond="frozen"`, assembles and factors $J$ at the first iterate to precondition GMRES. `precond="linear"` factors only its constant-coefficient part ([Section 7.5](#75-newton-krylov)). The line search and the boundary data work as in the direct mode.
+**Complex-step Newton, without forming the Jacobian.** With `linear="gmres"` (or `"lgmres"`) and `jv="complex-step"`, step 2 is skipped. Each Newton system is solved by GMRES, which needs only products $J v$, and each product is one evaluation of the residual at a complex field, $J v = \mathrm{Im}\, R(u + i h v)/h$ with $h = 10^{-20}$, exact to rounding since nothing is subtracted. The method and its convergence are analyzed in D. Mitsotakis, *The complex-step Newton method and its convergence*, Numerische Mathematik 157 (2025) 993–1021, [doi:10.1007/s00211-025-01471-w](https://doi.org/10.1007/s00211-025-01471-w). With `precond=None` no Jacobian matrix is formed at all. The default, `precond="frozen"`, assembles and factors $J$ at the first iterate to precondition GMRES. `precond="linear"` factors only its constant-coefficient part ([Section 7.5](#75-newton-krylov)). The line search and the boundary data work as in the direct mode.
 
 ```python
 info = fd.newton(R, u, linear="gmres",     # GMRES for each Newton system
@@ -652,6 +677,8 @@ A built-in derivative condition with nonzero data still needs its `ds` term in `
 A coupled system uses a `ProductFunction`:
 
 ```python
+V = fd.SplineSpace(grid, 3, bc="dirichlet")
+W = fd.LagrangeSpace(grid, 3, bc=("dirichlet", "free"))
 P = fd.ProductSpace(V, W)
 U = fd.Functions(P, "U")
 a, b = U                                      # its fields, for the form
@@ -719,7 +746,7 @@ for n in range(nsteps):
 
   A list of terms, $f(U) = \sum_k c_k\,T_k(U)$, is for what one form cannot hold: an assembled `Matrix` $A$ (a linear term $A U$ with Jacobian $A$), a rank-2 `Form` (used as a `Matrix`, assembled once, or at every evaluation when it contains a Function or a Constant), or separately defined forms to combine with weights. Each entry is a term on its own ($c_k = 1$) or a pair `(c_k, T_k)`, so `[A, (-1.0, Nf)]` is $f(U) = A U - \mathcal N(U)$. A rank-1 form that contains no Function, such as `fd.form(fd.cos(t)*v*dx)`, is a source term. It is evaluated as it is and left out of the Jacobian, in `fd.IRK`, `fd.ERK` and `fd.SSPRK` alike. The Jacobian $f'(U)$ is then exact, the matrices plus `Form.jacobian` of each form. When the forms contain more than one Function, `unknown=` names the one that is the state. A callable `rhs` works too, with `jacobian=` a callable returning a `Matrix`.
 - **The method.** `"gauss"` (Gauss-Legendre, order $2s$, symplectic, conserves every quadratic invariant) or `"radau"` (Radau IIA, order $2s - 1$, L-stable, stiffly accurate), with $s$ = 1, 2 or 3 stages, or `method=(A, b)` for any other tableau. `fd.butcher(method, s)` returns $(A, b, c)$.
-- **The Newton iteration.** The $s$ stages are solved together. Their Jacobian $\delta_{ij} M - \Delta t\,a_{ij} f'(U_i)$ is assembled by `fd.block` into one banded matrix on `ProductSpace(V, ..., V)`, so each iteration is one direct solve. `newton=` sets how often this matrix is factored. `"exact"`, the default in 1D, re-evaluates it at every iteration, the classical Newton method ([Section 12.6](#126-implicit-time-stepping) gives the 2D default). `"simplified"` factors it once per step at $(t_n, u^n)$ and reuses it. It needs more iterations, but each one costs less. `"frozen"` keeps that factorization from step to step. It renews it at once when Newton fails, and at the next step when Newton slows down. `refresh=` sets when, with the default `"auto"` and the same rule as in 2D ([Section 12.6](#126-implicit-time-stepping)). A linear problem with a fixed step is then factored once. For a BBM solitary wave on 801 cubic splines, Gauss 2, 50 steps, `"exact"` makes 149 factorizations, `"simplified"` 50 and `"frozen"` 6. `irk.factorizations` counts the factorizations. The stages of one step start the next.
+- **The Newton iteration.** The $s$ stages are solved together. `newton=` sets how their matrix is formed and how often it is factored. `"exact"`, the default in 1D, re-evaluates the Jacobian $\delta_{ij} M - \Delta t\,a_{ij} f'(U_i)$ at every iteration, the classical Newton method ([Section 12.6](#126-implicit-time-stepping) gives the 2D default). It is assembled by `fd.block` into one banded matrix on `ProductSpace(V, ..., V)`, so each iteration is one direct solve. `"simplified"` takes the Jacobian $J = f'(u^n)$ at $(t_n, u^n)$ for every stage, factors once per step and reuses the factorization. It needs more iterations, but each one costs less. The stage matrix is then $I \otimes M - \Delta t\, A \otimes J$, and it is split by the eigenvalues $\lambda_k$ of the Butcher matrix $A$ into $s$ banded systems $M - \Delta t\, \lambda_k J$ of size $n$ with the bandwidth of $M$, complex for a conjugate pair and one per pair (Butcher's transformation, as on 2D meshes). They are factored by a banded LU with partial pivoting and solved in parallel, and `irk.stage_kinds` lists them. A `backend=` other than `"Auto"`, or a Butcher matrix that is not diagonalizable, keeps the one banded matrix of size $sn$. `"frozen"` keeps the factorization of `"simplified"` from step to step. It renews it at once when Newton fails, and at the next step when Newton slows down. `refresh=` sets when, with the default `"auto"` and the same rule as in 2D ([Section 12.6](#126-implicit-time-stepping)). A linear problem with a fixed step is then factored once. For a BBM solitary wave on 801 cubic splines, Gauss 2, 50 steps, `"exact"` makes 149 factorizations, `"simplified"` 50 and `"frozen"` 6. `irk.factorizations` counts the factorizations. The stages of one step start the next.
 
   `tol` (default $10^{-12}$), `rtol` and `maxiter` (default 20) apply to the stage residual. The line search of `fd.newton` is off unless `line_search=True` is given. A step whose Newton iteration fails raises a `RuntimeError` with the reason. `tol` is absolute, but the round-off floor of $\|F\|$ grows with the problem (about $2\cdot 10^{-13}$ for KdV at $n = 400$, $3\cdot 10^{-10}$ at $n = 8000$). `xtol` (default $10^{-12}$) handles that. Newton also stops when the step shows that the stages have converged. That is when $\frac{\theta}{1-\theta}\|d_k\| \le \texttt{xtol}\,\|K\|$, with the contraction rate $\theta = \|d_k\| / \|d_{k-1}\|$ (as in Hairer and Wanner's IRK codes), or when a full step leaves $\|F\|$ where it was while $\|d_k\| \le \sqrt{\texttt{xtol}}\,\|K\|$. So large problems need no retuning of `tol`. `xtol=0` switches this test off ([Section 7.7](#77-tolerances-round-off-and-conservation)).
 - **Time.** For $M u' = f(t, u)$, write $t$ as a `fd.Constant` in the forms of `rhs` and pass it as `time=`. `fd.IRK` sets it to the stage time $t_n + c_i \Delta t$ before every evaluation of $f$ and of its Jacobian, and to $t_{n+1}$ after the step. `t0=` is the initial time, and `irk.t` the current one. A callable `rhs` may take `(t, U)` instead of `U`, and its `jacobian` likewise.
@@ -774,9 +801,9 @@ The Jacobian of the linear part of the form is the assembled $S$, so Newton is u
 
 $$\partial_x^m u_h = \sum_{k<n-1} (c_k - c_{k+1})\, S_k, \qquad S_k = \partial_x^m N_0 + \dots + \partial_x^m N_k,$$
 
-on every element whose $n$ local functions sum to one. That is every element of a free or periodic spline, Lagrange or Lobatto DG space. Next to an essential condition, where a function is missing, the plain sum $\sum_k c_k\, \partial_x^m N_k$ is kept. In exact arithmetic the two are equal. In floating point the plain sum gives a constant $c$ the derivative $c\, S_{n-1}$, where $S_{n-1}$ is the rounding error of $\sum_k \partial_x^m N_k = 0$. On a uniform mesh it is the same in every element, so it adds up with one sign over the elements and over the steps. For $u_t + u_x = 0$ with 256 periodic cubic Lagrange elements the mass drifted linearly by $6 \cdot 10^{-12}$ over $10^4$ steps of RK4, and now stays within $2 \cdot 10^{-14}$. This holds for `D(w, m)` of any order in a form and for `u(x, m)`, in 1D. An assembled matrix applied to a vector does not have this property, which is one more reason to write the residual with forms.
+on every element whose $n$ local functions sum to one. That is every element of a free or periodic spline, Lagrange or Lobatto DG space. Next to an essential condition, where a function is missing, the plain sum $\sum_k c_k\, \partial_x^m N_k$ is kept. In exact arithmetic the two are equal. In floating point the plain sum gives a constant $c$ the derivative $c\, S_{n-1}$, where $S_{n-1}$ is the rounding error of $\sum_k \partial_x^m N_k = 0$. On a uniform mesh it is the same in every element, so it adds up with one sign over the elements and over the steps. For $u_t + u_x = 0$ with 256 periodic cubic Lagrange elements the mass drifts linearly by $6 \cdot 10^{-12}$ over $10^4$ steps of RK4 with the plain sum, and stays within $2 \cdot 10^{-14}$ with the differences. This holds for `D(w, m)` of any order in a form and for `u(x, m)`, in 1D. An assembled matrix applied to a vector does not have this property, which is one more reason to write the residual with forms.
 
-When an assembled matrix must be applied in the residual, imposing the identity in floating point also works: `S = 0.5 * (S - S.T)` is exactly skew and `M = 0.5 * (M + M.T)` exactly symmetric. For KdV this gives about $2 \cdot 10^{-14}$. More accurate entries do not help. Building the quadrature tables in coordinates local to each element (tried on 2026-09-25 and reverted) shrank the largest entry of $S + S^{\mathsf T}$ from $1.6 \cdot 10^{-11}$ to $2.9 \cdot 10^{-14}$, and the drift stayed at $10^{-12}$, because what accumulates is the sign-coherent part of the rounding, not its size.
+When an assembled matrix must be applied in the residual, imposing the identity in floating point also works: `S = 0.5 * (S - S.T)` is exactly skew and `M = 0.5 * (M + M.T)` exactly symmetric. For KdV this gives about $2 \cdot 10^{-14}$. More accurate entries do not help. Building the quadrature tables in coordinates local to each element, as FEMd does on grids that are uniform to rounding ([Section 3.4](#34-non-uniform-grids)), shrinks the largest entry of $S + S^{\mathsf T}$ from $1.6 \cdot 10^{-11}$ to about $10^{-14}$, and the drift does not fall, because what accumulates is the sign-coherent part of the rounding, not its size.
 
 ### 7.8 Explicit SSP Runge-Kutta and limiting
 
@@ -817,7 +844,7 @@ For Burgers with $\sin(2\pi x)$ on 100 elements and $M = 50$: before the shock t
 | `"mc"` | monotonized central | $\max\left(0, \min\left((1 + r)/2, 2, 2r\right)\right)$ |
 | `"vanalbada"` | Van Albada | $(r + r^2)/(1 + r^2)$ |
 
-On a nonuniform grid the same formulas are used with divided differences. With elements of degree 1 and the default `troubled="all"`, the means evolve, to round-off, exactly as the cell averages of the finite volume scheme with the same numerical flux. So TVD2 is first order at smooth extrema and UNO2 second order. For $u_t + u_x = 0$ with $\sin 2\pi x$ on 40 to 320 elements, the maximum error decreases at a rate between 1 and 1.6 with TVD2 and at the rate 2 with UNO2, for every limiter.
+On a non-uniform grid the same formulas are used with divided differences. With elements of degree 1 and the default `troubled="all"`, the means evolve, to round-off, exactly as the cell averages of the finite volume scheme with the same numerical flux. So TVD2 is first order at smooth extrema and UNO2 second order. For $u_t + u_x = 0$ with $\sin 2\pi x$ on 40 to 320 elements, the maximum error decreases at a rate between 1 and 1.6 with TVD2 and at the rate 2 with UNO2, for every limiter.
 
 ```python
 lim = fd.SlopeLimiter(V, "vanalbada", "uno2")             # every element, as in the finite volume scheme
@@ -842,7 +869,7 @@ for n in range(nsteps):
 | `"euler"` | 1 | 1 | forward Euler |
 | `"midpoint"`, `"rk2"` | 2 | 2 | explicit midpoint rule |
 | `"heun"` | 2 | 2 | explicit trapezoidal rule (the same as `fd.SSPRK(order=2)`) |
-| `"ralston"` | 2 | 2 | Ralston's method, the smallest error constant of order 2 |
+| `"ralston"` | 2 | 2 | Ralston's method, the smallest error constant among two-stage methods of order 2 |
 | `"rk3"` | 3 | 3 | Kutta's third-order method |
 | `"rk4"` | 4 | 4 | the classical fourth-order method |
 | `"3/8"` | 4 | 4 | Kutta's 3/8 rule |
@@ -964,7 +991,7 @@ Every 1D form ends up in these kernels, called from C++ by `FormAssembler1D` ([S
 
 ## 10. Two-dimensional meshes
 
-The meshes of this section carry the spaces of [Section 11](#11-spaces-in-two-dimensions). `triangulate` takes a polygon and returns a quality-guaranteed Delaunay triangulation of it: arrays of points and triangles, full neighbor topology, and markers carried through from the input rings.
+The meshes of this section carry the spaces of [Section 11](#11-spaces-in-two-dimensions). `triangulate` takes a polygon and returns a Delaunay triangulation of it with a guaranteed minimum angle: arrays of points and triangles, full neighbor topology, and markers carried through from the input rings.
 
 ```python
 m = fd.triangulate([(0, 0), (2, 0), (2, 1), (0, 1)],      # outer polygon
@@ -980,7 +1007,20 @@ The pipeline is Bowyer-Watson for the initial Delaunay triangulation, midpoint s
 
 **`min_angle` is in true degrees, and has a ceiling.** Ruppert's algorithm is proved to terminate up to $20.7^\circ$ and in practice reaches about $33^\circ$. A `min_angle` of $34^\circ$ or more raises `ValueError` up front. The geometry sets its own limit. A corner of the input polygon with interior angle $\alpha$ forces a triangle with an angle of at most $\alpha$. So asking for more than the sharpest input corner also raises `ValueError`, and the message gives the angle of that corner. Nothing here runs until it exhausts memory. A target that is merely expensive stops at `max_points` with a `RuntimeError` that counts the triangles still failing each criterion.
 
-**Corner triangles.** By default the triangle that fills a corner of the polygon often has two of its edges on the boundary. Then all three of its vertices are constrained, and the element has no free degree of freedom once Dirichlet data is imposed everywhere. `interior_vertex=True` rules that out. Where flipping the third edge reaches an interior vertex and keeps the angle bound, it flips that edge. Elsewhere it inserts a vertex. A flipped corner edge is not Delaunay, so with this option the mesh is not always a Delaunay triangulation. The option halves the ceiling. Two triangles must then share each corner, so one of them has an angle of at most $\alpha/2$. On the usual geometry with $90^\circ$ corners the ceiling is $45^\circ$, so this never bites.
+**Sharp corners.** Where two sides meet at a small angle, splitting them at their midpoints can go on without end, because each new point disturbs the other side. When that happens `triangulate` starts again and splits the sides of such corners at distances from the corner that are powers of two, so that the pieces next to the corner have the same length on both sides. The mesh then ends with every triangle above `min_angle`, whatever the lengths of the two sides. A domain that does not run into this problem gets the mesh of the plain algorithm. `min_angle` may be the angle of the sharpest corner itself, and is then met up to $0.1\%$. The triangle in the tip always keeps the angle of the corner, and a very sharp corner costs triangles, since the elements along it are as small as the gap between the two sides.
+
+**A bound for everything but the tip.** `min_angle` is one number for the whole domain, so a corner of $5^\circ$ allows a request of at most $5^\circ$ everywhere. `exempt_corners=True` removes that limit.
+
+```python
+m = fd.triangulate(boundary, min_angle=20, max_area=0.05, exempt_corners=True)
+m.report["sharp_corners"]                              # the vertices whose corner is sharper than min_angle
+m.report["exempt_triangles"]                           # the triangles below min_angle, at those vertices
+m2 = fd.refine_local(m, polygon, max_area=1e-3, exempt_corners=True)
+```
+
+The triangles whose smallest angle is at a sharp corner are left out of the angle test, usually one for each corner, and every other triangle meets `min_angle`. At a thin notch, where the domain is on the wide side of the corner, nothing needs to be exempt and nothing is. Without the option both kinds of domain are refused, as before. With `interior_vertex=True` a corner counts as sharp from below twice `min_angle`, its triangles may have all their vertices on the boundary, and `min_angle` should be $25^\circ$ or less.
+
+**Corner triangles.** By default the triangle that fills a corner of the polygon often has two of its edges on the boundary. Then all three of its vertices are constrained, and the element has no free degree of freedom once Dirichlet data are imposed everywhere. `interior_vertex=True` rules that out. Where flipping the third edge reaches an interior vertex and keeps the angle bound, it flips that edge. Elsewhere it inserts a vertex. A flipped corner edge is not Delaunay, so with this option the mesh is not always a Delaunay triangulation. The option halves the ceiling. Two triangles must then share each corner, so one of them has an angle of at most $\alpha/2$. On the usual geometry with $90^\circ$ corners the ceiling is $45^\circ$, so this never bites.
 
 The arrays are views onto the C++ mesh that owns them, so they cost nothing to take and must not be written to. Call `.copy()` on one to edit it. The full argument list is in [the API reference](reference/meshing-2d.md#j-2d-meshing).
 
@@ -1007,7 +1047,7 @@ Every interior vertex moves to the centroid of its one-ring, but only if the mov
 
 Three to five passes is the useful range. The worst quality reaches its final value by the third pass, and the vertex positions settle to machine precision by the twenty-fifth. On a mesh from `bisect_triangles` or `split_triangles`, pass `restore_delaunay=False` so the flip back to Delaunay does not undo their structure. `restore_delaunay(mesh)` does that flip on its own when you do want it.
 
-**Inside `triangulate` the size bounds hold too.** A vertex moving to its centroid enlarges the triangles on the far side. Before 2026-09-29, `smooth=` left triangles up to a third larger than `max_area` and edges up to 13% longer than `max_edge`. Inside `triangulate` a move is now also rejected when it makes a triangle of the fan larger than `max_area`, or an edge at the vertex longer than `max_edge`. The Delaunay flips that end each pass can still enlarge a triangle, since a flip keeps its quadrilateral but changes the diagonal. So `triangulate` refines once more after smoothing. That adds one or two points on a mesh of a thousand and restores `min_angle`, `max_area`, `max_edge` and the Delaunay property. With `interior_vertex=True` the corner repair runs after smoothing instead. Every triangle then keeps an interior vertex, and `min_angle`, `max_area` and `max_edge` still hold, but the mesh is not always Delaunay. `fd.smooth` on its own knows no size bounds and keeps only the shape guards.
+**Inside `triangulate` the size bounds hold too.** A vertex that moves to the centroid of its ring enlarges the triangles on the far side. Inside `triangulate` a move is therefore also rejected when it makes a triangle of the fan larger than `max_area`, or an edge at the vertex longer than `max_edge`. The Delaunay flips that end each pass can still enlarge a triangle, since a flip keeps its quadrilateral but changes the diagonal. So `triangulate` refines once more after smoothing. That adds one or two points on a mesh of a thousand and restores `min_angle`, `max_area`, `max_edge` and the Delaunay property. With `interior_vertex=True` the corner repair runs after smoothing instead. Every triangle then keeps an interior vertex, and `min_angle`, `max_area` and `max_edge` still hold, but the mesh is not always Delaunay. `fd.smooth` on its own knows no size bounds and keeps only the shape guards.
 
 ### 10.2 Refining a mesh you already have
 
@@ -1034,6 +1074,123 @@ bad = eta > tol                              # an error indicator per triangle
 m2 = fd.bisect_triangles(m, bad)             # or a list of indices
 u2 = np.concatenate([u, np.zeros(m2.npoints - m.npoints)])   # old dofs keep their index
 ```
+
+**Refining inside a polygon.** `fd.refine_local(mesh, polygon, ...)` refines the part of a mesh that a polygon covers, with no list of triangles to build:
+
+```python
+m2 = fd.refine_local(m, [(0.75, 0.25), (1.25, 0.25), (1.25, 0.75), (0.75, 0.75)], max_area=5e-4)
+m2 = fd.refine_local(m, fd.circle(0.45, 0.5, 0.2, 48), max_edge=0.03)     # a circle
+m2 = fd.refine_local(m, polygon, levels=2, method="bisect")               # every selected triangle bisected twice
+```
+
+The selected triangles are refined until each has at most the area `max_area` and no edge longer than `max_edge`. Without a size limit every selected triangle is refined `levels` times, once by default. `method="delaunay"`, the default, inserts circumcenters as `refine_triangles` does, and `method="bisect"` is the bisection of `bisect_triangles`. With either method the mesh stays conforming, with no hanging nodes, the function returns a refined copy, and the vertex numbering is append-only.
+
+- **The polygon only selects.** It does not become part of the mesh: no vertex is put on it and no segment follows it. A triangle is selected when the polygon covers part of it (`select="intersect"`), so a polygon smaller than a triangle still refines the triangle around it, and a triangle that only touches the polygon along a side or at a vertex is not selected. `select="centroid"` selects the triangles whose centroid is inside.
+- **Holes and boundaries.** The mesh has triangles only inside its domain, so the polygon may reach over the boundary and may contain holes. The part of it outside the domain selects nothing, and a hole it contains stays empty. Boundary segments inside the polygon are split at their midpoints as the triangles next to them shrink, and each half keeps the marker of its segment. A hole made with `fd.circle` stays the polygon it was, with the new points on its sides and not on the circle. `report["refine_local"]` says what the polygon met: `holes_inside` and `hole_markers`, `segment_splits` and `split_markers`, `polygon_area` and `covered_area`, and `clipped` when part of the polygon has no mesh under it. A polygon that covers no triangle refines nothing and gives a `RuntimeWarning`.
+- **Only the selected part is held to the bounds.** The size limits apply to the selected triangles. The angle bound of the Delaunay method applies to them and to every triangle that is created. The rest of the mesh is left as it is, even where it does not meet the bound, which is the difference from `refine_triangles`, whose bounds hold over the whole mesh. The refinement still reaches a little outside the polygon, since a triangle that the polygon cuts is refined whole and the angle bound grades the mesh from the fine part to the coarse one.
+- **Angle bound.** `min_angle` defaults to the smaller of $20^\circ$ and the smallest angle of the selected triangles (less $0.1\%$ for rounding), so that it can be reached at a sharp corner that the polygon covers. When the refinement reaches a sharper corner next to the polygon, the default is lowered to what that corner allows. `report["refine_local"]["min_angle"]` is the bound that was used. Asking for more than such a corner allows raises a `RuntimeError` that names the place.
+- **Which method.** The Delaunay method needs a constrained Delaunay mesh, as `triangulate`, `smooth` and `rectangle_mesh` return. After `bisect_triangles` or `split_triangles`, and on a mesh from `mapped_mesh` that is not Delaunay, it raises a `ValueError`. Use `method="bisect"` there, or `fd.restore_delaunay` first, which changes triangles all over the mesh. On a structured mesh `method="bisect"` keeps the right-angled triangles, while the Delaunay method replaces them by an unstructured patch.
+
+**Refining to a size function.** `fd.refine_to_size(mesh, h)` refines a mesh until no triangle has an edge longer than $h(x, y)$, for graded meshes. It is `max_edge` as a function of the place:
+
+```python
+coarse = fd.triangulate(boundary, holes=holes, max_area=0.1)
+m = fd.refine_to_size(coarse, 0.02 + 0.1 * fd.abs(fd.x - 0.5))                         # an expression
+m = fd.refine_to_size(coarse, lambda x, y: np.minimum(0.2, 0.01 + 0.3 * np.hypot(x, y)))   # a function of two arrays
+```
+
+- **What h can be.** A number, a function `h(x, y)` that is called with arrays, an expression in `fd.x`, `fd.y`, Constants and Functions, or a Function on another mesh that covers the domain. It must be positive. A function may return `np.inf` where nothing limits the size. Nothing is coarsened, so start from a coarse mesh.
+- **The grade.** A size that jumps would put a small triangle next to a large one. `grade` (0.3 by default) is the largest slope of the size: $h$ is replaced by the largest function below it that changes by at most `grade` times the distance. An $h$ that is less steep stays as it is. A smaller grade gives a smoother mesh with more triangles. With `grade=None` only the angle bound grades the mesh.
+- **What is guaranteed.** $h$ is sampled in each triangle at 7 points or more, at most about one percent of the size of the domain apart, and the smallest value is the longest edge allowed. For a constant $h$ the number of triangles is about that of `triangulate(max_edge=h)`. A detail of $h$ that is smaller than the distance of the samples can be missed.
+- **Shape and method.** As in `refine_local`: every triangle that is created meets `min_angle` (20 by default), `exempt_corners=True` leaves out the tips of sharper corners, and `method="bisect"` works on a mesh that is not Delaunay. Without `exempt_corners` a sharp corner can lower the default bound for the whole mesh, and `report["refine_to_size"]["min_angle"]` has the bound that was used.
+- **The report.** `h_min` and `h_max` are the range of the size that was used, and `graded` counts the triangles that the grade has made smaller.
+
+**Optimizing the triangles.** `fd.optimize(mesh)` moves the vertices of a mesh so that its triangles come closer to equilateral and neighbors closer in size. It keeps the number of vertices and the domain:
+
+```python
+m  = fd.refine_to_size(coarse, 0.02 + 0.1 * fd.abs(fd.x - 0.5))
+m2 = fd.optimize(m)                              # the same grading, better triangles
+m2 = fd.optimize(fd.triangulate(boundary, max_area=1e-3), 1.0)     # equal sizes, for a uniform mesh
+m2 = fd.optimize(m, boundary="fixed")            # the boundary vertices stay, for periodic sides
+```
+
+- **What it does.** It lowers the error of the linear interpolant of $|x|^2$, the energy of the optimal Delaunay triangulation (Chen and Xu, *J. Comput. Math.* 22 (2004), 299-308). Each pass moves the vertices one after the other and then flips edges until the mesh is constrained Delaunay again. For equal sizes neither step can raise the energy.
+- **Against `smooth`.** On a mesh of an L-shaped domain with a hole and 9101 triangles, the mean of the smallest angles is $45.9^\circ$ after `triangulate`, $49.1^\circ$ after `smooth` and about $51^\circ$ after `optimize`. The standard deviation of the edge lengths falls from 19% of their mean to 16% and 10%.
+- **The sizes.** By default the triangles keep the sizes that the mesh has, so a graded mesh stays graded. An `h` as in `refine_to_size` asks for others, and only its proportions matter. The vertices settle near where they are, so an `h` very different from the sizes of the mesh is followed only in part. Refine first, optimize after. An edge can become longer than the `h` of `refine_to_size`, which was rare in tests.
+- **The boundary.** Vertices inside a straight side slide along it. Corners stay, and so do vertices where the marker changes, so the domain and every marked part are the same as before. With `boundary="fixed"` none of them moves.
+- **The smallest angle** never falls below `min_angle` ($30^\circ$ by default) or what it was, whichever is smaller.
+- **What it is not.** The vertices with 5 or 7 neighbors stay scattered, so the mesh is not smooth in the sense that superconvergence needs. Use `refine_uniform` for that, after `optimize`. Values at the vertices of the old mesh do not belong to the new one.
+
+About 20 passes settle a mesh. The result is the same for any number of threads.
+
+**Refining the whole mesh uniformly.** `fd.refine_uniform(mesh, levels)` splits every triangle into four similar ones by joining the midpoints of its sides, `levels` times. All angles stay what they are, $h$ is halved exactly at every level, and since every triangle is split there are no hanging nodes.
+
+```python
+coarse = fd.triangulate(boundary, holes=holes, min_angle=28, max_area=0.1, smooth=3)
+m = fd.refine_uniform(coarse, 3)                       # 64 times the triangles, h divided by 8
+parent = np.arange(m.ntriangles) // 4**3               # the coarse triangle of each fine one
+fd.parallelogram_defect(m).exceptional_area(0.1)       # the part of the area where the mesh does not vary smoothly
+```
+
+- **Why it differs from a smaller `max_area`.** In a mesh from `triangulate` two neighboring triangles differ in size and shape by a fixed relative amount, however fine the mesh is. After `refine_uniform` the mesh inside each triangle of `coarse` is exactly uniform, and any two triangles that share an edge there form a parallelogram. That fails only across the edges of `coarse`, and the triangles next to those edges cover an area $O(h)$. This holds for any polygon with holes.
+- **What it gives.** On such meshes the $P_1$ solution $u_h$ is closer to the interpolant $u_I$ than to the solution, $|u_h - u_I|_1 = O(h^{1+\rho})$ with $\rho = \min(\alpha, \sigma/2, 1/2)$, when the pairs of triangles are parallelograms up to $O(h^{1+\alpha})$ except on an area $O(h^\sigma)$ (J. Xu and Z. Zhang, Math. Comp. 73, 2004). Here $\sigma = 1$ and $\alpha$ is arbitrary, so the rate is at least $3/2$. The table is for a Poisson problem with a smooth solution on an L-shaped region with two holes.
+- **Convergence studies.** Refining one coarse mesh gives a family of nested meshes with the same shapes at every level, so the rates are not disturbed by the differences between independent meshes.
+- **Order of the steps.** Improve and refine locally first, with `smooth` and `fd.refine_local`, and call `refine_uniform` last. `smooth` or `restore_delaunay` on its result destroys the structure. The result is Delaunay only when `coarse` is Delaunay and has no obtuse triangle.
+- **Numbering, markers and data.** Old vertices keep their numbers. Triangle $t$ becomes the triangles $4^k t, \dots, 4^k (t+1) - 1$ after $k$ levels, so data per triangle carry over with `np.repeat(data, 4**k)`. The halves of a side keep its marker, and opposite sides that match for a periodic space still match. Sides stay straight, so a hole made with `fd.circle` stays the polygon it was.
+
+| levels | triangles | $\lvert u_h - u_I \rvert_1$ | rate | exceptional area | triangles from `triangulate` | $\lvert u_h - u_I \rvert_1$ | rate | exceptional area |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 1440 | 6.48e-03 | 1.82 | 48% | 1202 | 2.02e-02 | 0.95 | 99% |
+| 3 | 5760 | 1.78e-03 | 1.86 | 27% | 4705 | 1.06e-02 | 0.95 | 99% |
+| 4 | 23040 | 4.82e-04 | 1.89 | 14% | 18854 | 5.04e-03 | 1.07 | 99% |
+| 5 | 92160 | 1.29e-04 | 1.90 | 7% | 74877 | 2.59e-03 | 0.97 | 99% |
+
+`fd.parallelogram_defect(mesh)` measures how smoothly any mesh varies. Two triangles that share the edge $(a, b)$ and have the opposite vertices $p$ and $q$ form a parallelogram when $p + q = a + b$. The defect of the edge is $|p + q - a - b|$, and `d.relative` is the defect over the longest edge of the pair. `d.exceptional_area(tol)` is the part of the area covered by triangles with an edge of relative defect above `tol`. On `rectangle_mesh` and `mapped_mesh` with the diagonal `"right"` or `"left"` the relative defect is zero or $O(h)$ everywhere. With `"alternate"` and `"crossed"` it is not.
+
+**Refining with a grading.** `fd.refine_graded(mesh, levels)` makes the same triangles as `refine_uniform` and then moves their vertices by a fixed map of each coarse triangle onto itself. It grades towards corners and removes much of the jump in size between coarse triangles:
+
+```python
+coarse = fd.optimize(fd.triangulate(boundary, holes=holes, max_area=0.1))
+m = fd.refine_graded(coarse, 4)                                     # gradual sizes
+m = fd.refine_graded(coarse, 5, corners="reentrant", degree=2)      # and finer at the reentrant corners, for P2
+m = fd.refine_graded(coarse, 5, corners=[(1, 1)], power=2.5)        # a corner and a power of your own
+```
+
+- **Towards a corner.** At a corner with the angle $\omega > \pi$ the solution behaves like $r^{\pi/\omega}$, and on uniform meshes the error of the gradient is only $O(h^{\pi/\omega})$ for every degree. With the power $p$ the size at the distance $r$ from the corner is about $r^{1 - 1/p}$ times that away from it. The full order $k$ needs $p > k\omega/\pi$, and the default is $1.2$ times that bound. Where a Dirichlet side meets a Neumann side the exponent is $\pi/(2\omega)$, so give twice that power.
+- **Which corners.** `corners="reentrant"` takes the corners with an angle above $230^\circ$, which leaves out the vertices of a round hole. Otherwise give the points. They must be vertices of the coarse mesh.
+- **The blend.** Each vertex of the coarse mesh gets a weight $w > 0$, and the barycentric coordinates change by $\lambda_i \to w_i \lambda_i / \sum_j w_j \lambda_j$. The Jacobian $w_1 w_2 w_3 / (\sum_j w_j \lambda_j)^3$ is positive, so no triangle turns over. The weights are those that make the jumps of the size across the coarse edges small. Equal triangles stay equal. The coarse mesh still decides the sizes, so use `refine_to_size` and `optimize` on it first.
+- **Smoothness.** The map is fixed and smooth on each coarse triangle, so two neighbors inside one form a parallelogram up to $O(h^2)$, and the exceptional triangles along the coarse edges cover an area $O(h)$. This is the condition of `refine_uniform`, now for graded meshes. It does not hold at a corner that is graded to, where the map is not smooth. Superconvergence on graded meshes for such corners is studied by Chen and Li (*J. Comput. Math.* 28 (2010), 11-31).
+- **Nested levels.** Without corners the map takes lines to lines, so the P1 functions of one level are P1 functions on the next. With corners only the vertices are nested.
+- **What stays.** The coarse edges, the domain, the holes and the markers. Do not flip edges or move vertices afterwards.
+
+On an L-shaped domain with the solution $r^{2/3}\sin(2\theta/3)$ the last observed rates of the gradient error are:
+
+| elements | `refine_uniform` | `refine_graded(..., corners="reentrant")` | smallest angle |
+|---|---|---|---|
+| P1 | 0.66 | 0.97 | $25^\circ$ |
+| P2 | 0.67 | 1.94 | $5.7^\circ$ |
+| P3 | 0.67 | 2.85 | $1.5^\circ$ |
+
+The large powers of the higher degrees make long triangles at the corner. The smallest angle settles as the levels grow. For smooth solutions the blend changes little: in two tests the error of the gradient fell by about 1%, and $|u_h - u_I|_1$ by 9% and 19%, with the rates of `refine_uniform`.
+
+**Cutting spikes off.** A sharp corner of the domain forces a triangle with that angle, and only a change of the domain removes it. `fd.remove_spikes(mesh)` makes that change. It takes the thin triangles in the sharp corners out, and the edges behind them become the boundary.
+
+```python
+m = fd.triangulate(boundary, holes=holes, max_area=0.05, exempt_corners=True)
+fd.find_spikes(m)                                      # the triangles that would go, nothing is changed
+m2 = fd.remove_spikes(m, min_angle=20, marker=5)       # the new edges get the marker 5
+r = m2.report["remove_spikes"]
+r["removed_area"] / r["total_area"]                    # the part of the domain that is lost
+```
+
+- **What a spike is.** It starts at a corner of the domain with an angle below `min_angle`, and consists of the triangles below `min_angle` that are connected to that corner, when a nearly straight line of edges divides them from the rest. Otherwise it is taken from the tip inward, as long as the next triangle is below `min_angle` and has two edges on the boundary. On a mesh from `triangulate(..., exempt_corners=True)` that is usually one triangle for each sharp corner, and every triangle that is left meets `min_angle`.
+- **What stays.** No vertex moves and none is added. A triangle inside the domain is never taken out, so no hole appears, and the domain is not cut in two. Thin triangles that are not in a sharp corner stay, and `r["still_below"]` counts all the triangles below `min_angle` that are left. A corner that cannot be cut without splitting or losing the domain is kept, with a `RuntimeWarning`.
+- **Boundary conditions.** The new edges take the marker of the sides that were cut off, of the longer part when the two sides differ. `marker=` gives them one of their own, for a condition of their own.
+- **How much is lost.** The triangles in the tips decide it. Refine there first, with `fd.refine_local(..., exempt_corners=True)`, to cut less of the domain.
+- **Protection.** In a coarse mesh a single triangle can fill a long wedge, and cutting it off would take a large part of the domain. A spike with more than the fraction `max_removed` of the area (0.05 by default) is therefore kept, with a `RuntimeWarning`, and `r["large_corners"]` and `r["large_areas"]` list its corner and its area. The limit is for each spike, not for their sum. `max_removed=None` cuts all of them.
+- **Numbering.** The vertices that are left keep their order, and `r["vertex_map"]` gives the new index of every old vertex, or $-1$. A nodal vector carries over as `u[r["vertex_map"] >= 0]`.
+
+The solution on the new domain is not that of the old problem near the cut, since the domain is another one.
 
 ### 10.3 Structured meshes
 
@@ -1073,7 +1230,7 @@ u2 = u[m2.report["vertex_map"] >= 0]                           # a nodal vector 
 
 **Which vertices can go.** Any interior vertex, unless it ends an interior segment or its hole cannot be refilled without inverting a triangle or duplicating an edge. On the boundary, only a vertex in the middle of a straight side goes. Its two segments must carry the same marker, and its own marker must be that of the side (or of both its neighbors along the side). The two segments then merge into one, so the boundary and the area stay exactly as they were. Corners never go, and neither does a vertex that a marker singles out. `boundary=False` keeps every boundary vertex. A vertex that cannot go is kept, and `report["kept_reasons"]` says why. Removing one vertex can make a neighbor removable, so the list is swept until a sweep removes nothing.
 
-**Quality.** Removing many neighboring vertices at once produces large triangles joined to small ones, and without a bound nothing stops that from making slivers. Removing everything outside a disc around a hole took a $28^\circ$ mesh down to $2.1^\circ$. `min_angle=`, `max_edge=` and `max_area=` refuse each removal whose new triangles would break them. With `min_angle=20` the same request kept 35 more vertices and ended at $20.4^\circ$.
+**Quality.** Removing many neighboring vertices at once produces large triangles joined to small ones, and without a bound nothing stops that from making slivers. Removing everything outside a disk around a hole took a $28^\circ$ mesh down to $2.1^\circ$. `min_angle=`, `max_edge=` and `max_area=` refuse each removal whose new triangles would break them. With `min_angle=20` the same request kept 35 more vertices and ended at $20.4^\circ$.
 
 **Numbering.** The removed points are dropped and the others renumbered in their original order. `report["vertex_map"]` gives, for every old vertex, its new index or $-1$. Because the surviving vertices do not move, a $P_1$ nodal vector restricts to the coarse mesh exactly by dropping entries, `u[vertex_map >= 0]`. This is interpolation onto the coarse mesh, not $L^2$ projection.
 
@@ -1115,7 +1272,7 @@ Two triangles that share an edge read its nodes in opposite directions. The refe
 
 ### 11.2 $Q_k$ elements on quadrilaterals
 
-`fd.LagrangeSpace(quadmesh, k)` is the space of continuous $Q_k$ elements on a quadrilateral mesh. The object it returns is a `LagrangeSpaceQ`. It is used exactly as the triangle space: the same forms, systems and vector spaces, Dirichlet elimination by marker, `ds(marker)`, the solvers and Newton. Interior-facet terms (`dS`) are implemented for triangles only.
+`fd.LagrangeSpace(quadmesh, k)` is the space of continuous $Q_k$ elements on a quadrilateral mesh. The object it returns is a `LagrangeSpaceQ`. It is used exactly like the triangle space: the same forms, systems and vector spaces, Dirichlet elimination by marker, `ds(marker)`, the solvers and Newton. Interior-facet terms (`dS`) are implemented for triangles only.
 
 The nodes are the tensor product of $k+1$ points in each direction, equally spaced by default and the Gauss-Lobatto points with `nodes="lobatto"`. That is $(k+1)^2$ per quad: the vertices, $k-1$ on each edge (the same points as on a triangle edge) and $(k-1)^2$ inside. The basis is the product of the 1D Lagrange polynomials on those points, so it is nodal without a Vandermonde inverse. With Lobatto nodes it is also well conditioned at high degree. The geometry is bilinear, so the cells need not be parallelograms. The Jacobian then varies inside a cell, and the quadrature cache stores $J^{-1}$ at every point. The mapped space contains every polynomial of total degree $k$ on any convex quad, and all of $Q_k$ on parallelograms, which is what the approximation needs.
 
@@ -1168,11 +1325,11 @@ w.at([[0.3, 0.4]]), w.at([[0.3, 0.4]], what="div")     # [[1.2, 1.5]] and [5.0]
 fd.form(fd.div(w) * fd.dx).assemble()                   # 5.0, the integral over the unit square
 ```
 
-**Essential conditions.** $u\cdot n$ is essential in $H(\mathrm{div})$ and $u \times n$ in $H(\mathrm{curl})$. `dirichlet=[markers]`, `bc="dirichlet"` and `dirichlet={marker: data}` eliminate the edge degrees of freedom on those sides, as for Lagrange nodes. The data is either a vector field `lambda x, y: (gx, gy)`, whose normal or tangential part is used, or a scalar `g(x, y)`. For $RT$ a scalar is the normal component $u\cdot n$, with the outward normal. For $N1curl$ it is the tangential component $u\cdot t$, with the boundary positively oriented (the domain on the left). That is counter-clockwise on the outer boundary and clockwise around a hole. An interior side has no outward normal, so it takes vector data only. The edge values are $L^2$ projections of the data, so the flux or circulation through every side is exact. `V.lift(...)`, `fd.solve` and `fd.newton` use this data as they use Dirichlet data. Natural data enter through `ds`, with `fd.FacetNormal()`.
+**Essential conditions.** $u\cdot n$ is essential in $H(\mathrm{div})$ and $u \times n$ in $H(\mathrm{curl})$. `dirichlet=[markers]`, `bc="dirichlet"` and `dirichlet={marker: data}` eliminate the edge degrees of freedom on those sides, as for Lagrange nodes. The data are either a vector field `lambda x, y: (gx, gy)`, whose normal or tangential part is used, or a scalar `g(x, y)`. For $RT$ a scalar is the normal component $u\cdot n$, with the outward normal. For $N1curl$ it is the tangential component $u\cdot t$, with the boundary positively oriented (the domain on the left). That is counter-clockwise on the outer boundary and clockwise around a hole. An interior side has no outward normal, so it takes vector data only. The edge values are $L^2$ projections of the data, so the flux or circulation through every side is exact. `V.lift(...)`, `fd.solve` and `fd.newton` use these data as they use Dirichlet data. Natural data enter through `ds`, with `fd.FacetNormal()`.
 
 **Broken $P_k$.** `fd.DGSpace(m, k)` on a `Mesh2D` returns a `DGSpace2D`: the nodal $P_k$ basis of `LagrangeSpace2D` on every triangle with nothing shared, so a Function is two-valued on every edge. It has no condition built in, and boundary data enter weakly through `ds`. Forms couple its triangles through interior facets (`dS`, `jump`, `avg`, `n('-')`), for DG schemes ([Section 12.9](#129-discontinuous-galerkin-on-triangles)), and it is also the scalar partner of mixed methods ($RT_{k} \times DG_{k-1}$).
 
-All three join systems through `fd.ProductSpace(V, Q)`, where an $RT$ or $N1curl$ block unpacks as a vector and a DG block as a scalar ([Section 12.8](#128-mixed-and-hcurl-problems)). They are written to VTK with every cell's points apart, so the jumps show as they are. Quadrilaterals and curved edges are not supported for these families yet. Of the three, only `DGSpace` supports periodic sides ([Section 12.9](#129-discontinuous-galerkin-on-triangles)). The tests check the duality of the basis, the continuity of the normal or tangential component across every edge to $10^{-14}$ on distorted meshes with random vertex numbering, the interpolation and its commuting property, the exact sequence ($\nabla P_k \subset N1curl_k$, $\mathrm{rot}\, P_k \subset RT_k$), and the convergence rates below. They also compare the reference spaces with those of Basix for $k \le 5$, and the discrete spectra of div-div and curl-curl with scikit-fem's elements on the same mesh (agreement to $10^{-15}$), when those packages are installed.
+All three join systems through `fd.ProductSpace(V, Q)`, where an $RT$ or $N1curl$ block unpacks as a vector and a DG block as a scalar ([Section 12.8](#128-mixed-and-hcurl-problems)). They are written to VTK with every cell's points apart, so the jumps show as they are. Quadrilaterals and curved edges are not supported for these families yet. Of the three, only `DGSpace` supports periodic sides ([Section 12.9](#129-discontinuous-galerkin-on-triangles)). The tests check the duality of the basis, the continuity of the normal or tangential component across every edge to $10^{-14}$ on distorted meshes with random vertex numbering, the interpolation and its commuting property, the exact sequence ($\nabla P_k \subset N1curl_k$, $\mathrm{rot}\, P_k \subset RT_k$), and the convergence rates of [Section 12.8](#128-mixed-and-hcurl-problems). They also compare the reference spaces with those of Basix for $k \le 5$, and the discrete spectra of div-div and curl-curl with scikit-fem's elements on the same mesh (agreement to $10^{-15}$), when those packages are installed.
 
 ## 12. Finite elements in two dimensions
 
@@ -1216,7 +1373,7 @@ ug = V.lift({1: 0.0, 3: g3})                 # per marker, sides left out get ze
 
 Data given with the space, `dirichlet={marker: data}` or `data=` (anything `V.lift` takes), are used by every `fd.solve`, `fd.newton` and `fd.IRK` on the space and by `V.lift()`. Data given to a call, `fd.solve(a, L, dirichlet=...)`, apply to that call only and replace them. A callable $g(x, y, t)$ or $g(t)$ is data in time for `fd.IRK`. An expression in `fd.x`, `fd.y`, numbers and Constants, such as the inflow profile `(4*y*(1 - y), 0.0)` of a vector block, is data constant in time, and `V.interpolate` takes one too.
 
-The solution of $a(u, v) = L(v)$ with this data is $u = u_0 + u_g$ with $u_0$ in $V$ solving $a(u_0, v) = L(v) - a(u_g, v)$, exactly as in [Section 4.1](#41-lifting-step-by-step). `fd.solve(a, L, dirichlet=...)` does those steps and returns a Function of `V.unconstrained`. Without `dirichlet=` it uses the data given with the space and returns a Function of `V.unconstrained`. With no data anywhere it returns a Function of `V`, with homogeneous data. Where two sides with different data meet, the corner takes the data of the larger marker.
+The solution of $a(u, v) = L(v)$ with these data is $u = u_0 + u_g$ with $u_0$ in $V$ solving $a(u_0, v) = L(v) - a(u_g, v)$, exactly as in [Section 4.1](#41-lifting-step-by-step). `fd.solve(a, L, dirichlet=...)` does those steps. Without `dirichlet=` it uses the data given with the space. Either way it returns a Function of `V.unconstrained`. With no data anywhere it returns a Function of `V`, with homogeneous data. Where two sides with different data meet, the corner takes the data of the larger marker.
 
 **Periodic conditions** identify two sides. `periodic=(a, b)` makes side `b` a copy of side `a`, and a list of pairs combines several, so a rectangle from `rectangle_mesh` is doubly periodic with
 
@@ -1273,7 +1430,7 @@ A bilinear form on a 2D space assembles into a `SparseMatrix`, FEMd's own compre
 | iterative as a solver | `A.solver("cg", M="ssor", tol=1e-12)` | the same, behind the `solve()` interface |
 | dense LU | `A.solver("dense")` | small problems and tests |
 
-The preconditioners `"jacobi"`, `"ssor"` (with `omega`) and `"ilu0"` are built in C++ from the matrix and are applied without a round trip through Python. For a symmetric matrix SSOR and ILU(0) are symmetric, so either may precondition CG. ILU(0) of a $P_2$ or higher stiffness matrix is not guaranteed positive, and `P.min_pivot` reports the smallest pivot it met. SSOR and ILU(0) work on the matrix reordered by reverse Cuthill-McKee (`ordering="rcm"`, the default), which brings the entries they drop closer to the diagonal. On unstructured meshes ILU(0) then needs 30 to 45 per cent fewer CG iterations, and SSOR 10 to 20 per cent. `ordering="natural"` keeps the numbering of the space.
+The preconditioners `"jacobi"`, `"ssor"` (with `omega`) and `"ilu0"` are built in C++ from the matrix and are applied without a round trip through Python. For a symmetric matrix SSOR and ILU(0) are symmetric, so either may precondition CG. ILU(0) of a $P_2$ or higher stiffness matrix is not guaranteed positive, and `P.min_pivot` reports the smallest pivot it met. SSOR and ILU(0) work on the matrix reordered by reverse Cuthill-McKee (`ordering="rcm"`, the default), which brings the entries they drop closer to the diagonal. On unstructured meshes ILU(0) then needs 30 to 45 percent fewer CG iterations, and SSOR 10 to 20 percent. `ordering="natural"` keeps the numbering of the space.
 
 **Lumped mass.** `V.mass_matrix(lumped=True)` is a diagonal `SparseMatrix`. On a $Q_k$ space with `nodes="lobatto"` it is the tensor Gauss-Lobatto rule at the nodes, the entries of `u*v*dx(scheme="lobatto")`, whose off-diagonal entries are exactly zero on any quadrilateral mesh. On the other Lagrange and DG spaces it is the row sums of the mass matrix. $RT$ and $N1curl$ spaces have no lumped mass. The row sums are positive for $P_1$, $P_3$ and $P_5$, and for $Q_k$ up to $k = 7$. Where one is not positive, `lumped=True` raises `ValueError`. This happens for $P_2$, whose vertex rows sum to zero, and for $P_4$ and $P_6$. Systems (`VectorFunctionSpace`, `ProductSpace`) are lumped field by field, also with a slip condition. With the Gauss-Lobatto rule on $Q_k$ the eigenvalues of $-\Delta$ keep their order $2k$ ([Section 6.7](#67-quadrature)).
 
@@ -1281,7 +1438,7 @@ On the unit square with $P_2$ and $h = 1/150$ (89 401 unknowns), CG with ILU(0) 
 
 **The sparse Cholesky.** `sparse/cholesky.hpp` factors $P A P^T = L D L^T$ with $L$ unit lower triangular, in three phases. The ordering $P$ is an approximate minimum degree ordering (`sparse/amd.hpp`, after Amestoy, Davis and Duff), with supervariables, mass elimination, aggressive absorption, dense rows held back, and a post-order of the assembly tree. The symbolic phase finds the elimination tree (Liu's algorithm with path compression) and the column counts of $L$ (Gilbert, Ng and Peyton), in time about linear in the entries of $A$. The numeric phase is multifrontal. The columns are grouped into supernodes, runs of columns with nested structure, and a supernode absorbs the child just before it when the merged front keeps few explicit zeros (CHOLMOD's rule, as in the sparse LU). The front of a supernode is the dense lower triangle on its columns and the rows below them. It is assembled from $A$ and the contribution blocks of its children, its columns are eliminated in panels of 32 with dense updates, and what is left on the rows below is the contribution block for its parent. The supernodal tree is cut into subtrees that are factored concurrently, and the large fronts above them share their work between the threads ([Section 1.1](#11-openmp)). The factor has the same bits for any number of threads. `S.factor.supernodes`, `max_front` and `factor_subtrees` report the fronts and the cut. `S.factor.timings` gives the seconds of each phase of the last factorization (`prune`, `ordering`, `symbolic`, `numeric`, `partition`), as for the sparse LU. A new factor of a matrix with the same pattern and the same exact zeros as a factor still in use, such as a matrix assembled again from the same form at each Newton step, takes that factor's ordering and analysis, and only the numeric phase is done. The result is the same bit for bit as with a new analysis. `S.factor.analysis_reused` tells whether it happened. No square roots are taken and no pivoting is done, which a symmetric positive definite matrix never needs. `S.factor` of `S = A.solver()` holds the factorization, with `nnz_L`, `flops`, `min_pivot`, `permutation()` and `refactor(K)` for new values on the same pattern. It is a `SparsePreconditioner`, so `fd.cg(A, b, M=S)`, and `fd.ERK` on a `SparseMatrix`, apply it in C++ without a Python round trip.
 
-**Exact zeros in the pattern.** The sparse Cholesky, the pivoting $LDL^T$ and the sparse LU leave the stored entries that are exactly zero out of the ordering and the factor. A form on a `ProductSpace` stores every pair of fields, also the pairs that no term couples, such as the $\eta$-$u$ blocks of a Boussinesq left side or the pressure block of Stokes. Counted as couplings, these zeros would join independent fields and fill the factor with entries that come out zero. `S.factor.dropped_zeros` gives the number of entries left out. A `refactor(K)` with values that are nonzero where zeros were left out orders and analyses the matrix again.
+**Exact zeros in the pattern.** The sparse Cholesky, the pivoting $LDL^T$ and the sparse LU leave the stored entries that are exactly zero out of the ordering and the factor. A form on a `ProductSpace` stores every pair of fields, including the pairs that no term couples, such as the $\eta$-$u$ blocks of a Boussinesq left side or the pressure block of Stokes. Counted as couplings, these zeros would join independent fields and fill the factor with entries that come out zero. `S.factor.dropped_zeros` gives the number of entries left out. A `refactor(K)` with values that are nonzero where zeros were left out orders and analyzes the matrix again.
 
 | BBM-BBM matrix (205 531 unknowns, P2, slip) | stored factor |
 |---|---|
@@ -1292,15 +1449,15 @@ On this matrix the sparse Cholesky also factors and solves faster than SuperLU.
 
 `positive_definite=False` (`A.solver("cholesky", positive_definite=False)`) accepts negative pivots and refuses only a zero one. That factors symmetric quasi-definite matrices, such as $\begin{pmatrix} K & G \\ G^T & -C \end{pmatrix}$ with $K$ and $C$ positive definite, but an indefinite matrix may then be factored inaccurately. The Stokes saddle point, with its zero pressure block, needs pivoting and goes to the pivoting $LDL^T$.
 
-**The pivoting $LDL^T$.** A symmetric matrix that is not positive definite is factored by `sparse/ldlt.hpp`, a multifrontal $LDL^T$ after Duff and Reid. It uses the AMD ordering, post-orders the elimination tree, and merges small supernodes with a child as the Cholesky does, and eliminates each supernode in a dense front. $D$ has $1\times1$ and $2\times2$ blocks, chosen by a threshold test that bounds the growth of the factors (`threshold=0.01` by default), so the factorization is stable for any nonsingular symmetric matrix. A variable that fails the test is delayed to the parent front. `S.factor.inertia` gives the numbers of positive, negative and zero eigenvalues. For Stokes these are the velocity and the pressure unknowns, which checks that the discrete problem is well posed. On a Taylor-Hood channel with 179 501 unknowns it factors much faster than SuperLU. The pivots of a front are taken from a window of 32 fully summed columns, which are kept up to date, and the rest of the front is updated afterwards by dense blocks. Independent subtrees are factored concurrently, and the solves run in parallel through the same tree ([Section 1.1](#11-openmp)). `S.factor.factor_subtrees` reports the cut and `S.factor.timings` the seconds of each phase.
+**The pivoting $LDL^T$.** A symmetric matrix that is not positive definite is factored by `sparse/ldlt.hpp`, a multifrontal $LDL^T$ after Duff and Reid. It uses the AMD ordering, post-orders the elimination tree, merges small supernodes with a child as the Cholesky does, and eliminates each supernode in a dense front. $D$ has $1\times1$ and $2\times2$ blocks, chosen by a threshold test that bounds the growth of the factors (`threshold=0.01` by default), so the factorization is stable for any nonsingular symmetric matrix. A variable that fails the test is delayed to the parent front. `S.factor.inertia` gives the numbers of positive, negative and zero eigenvalues. For Stokes these are the velocity and the pressure unknowns, which checks that the discrete problem is well posed. On a Taylor-Hood channel with 179 501 unknowns it factors much faster than SuperLU. The pivots of a front are taken from a window of 32 fully summed columns, which are kept up to date, and the rest of the front is updated afterwards by dense blocks. Independent subtrees are factored concurrently, and the solves run in parallel through the same tree ([Section 1.1](#11-openmp)). `S.factor.factor_subtrees` reports the cut and `S.factor.timings` the seconds of each phase.
 
 **The sparse LU.** A nonsymmetric matrix is factored by `sparse/lu.hpp` with threshold pivoting. The pivot of a column is an entry at least `pivot_tol` (0.1) times the largest entry of the column. It is the diagonal when the diagonal passes this test, and the largest candidate otherwise. This bounds the growth of the factors per step by the reciprocal of `pivot_tol`. The default method (`method="frontal"`, `sparse/lu_frontal.hpp`) is multifrontal, after Duff and Reid and MA41. It orders the pattern of $A + A^T$ by AMD (any `ordering=` but `"natural"` gives this order) and groups its elimination tree into supernodes. The front of a supernode is a dense square matrix on its variables, on the rows and columns below them, and on the variables its children could not eliminate. It is assembled from $A$ and the children's contribution blocks, and eliminated in panels with dense updates. A supernode absorbs the child just before it when the merged front keeps few explicit zeros (relaxed amalgamation, with CHOLMOD's thresholds). Fewer and larger fronts mean less copying and more room for pivots. On the vortex-shedding matrix the fronts drop from 4063 to 2135 and the delayed pivots from about 250 to 20. The pivot rows are chosen among the fully summed rows of the front only, so the fill is that of the symmetric pattern. A column with no acceptable pivot there is delayed, with its row, to the parent front, where more of it is summed. `S.factor` reports `method`, `ordering`, `nnz_L`, `nnz_U`, `off_diagonal_pivots`, `delayed_pivots`, `fronts`, `max_front`, `min_pivot` and `max_pivot`. The alternative `method="columns"` is the left-looking column algorithm of Gilbert and Peierls, whose pivots may move anywhere. It suits a matrix whose pattern is far from symmetric. With `ordering="auto"` it orders the columns by AMD of $A + A^T$ when the diagonal is full and nonzero, and otherwise by AMD of the pattern of $A^T A$ (the bound of Gilbert and Ng behind COLAMD). On the complex stage matrix of the vortex-shedding problem with 17 051 unknowns the frontal method fills 2.0 million entries against 3.3 for the column method and 4.5 for SuperLU, and factors faster than both. The complex systems of `fd.IRK` go through it as two real matrices on one pattern. The solves run in parallel through the tree of the fronts, which holds $L$ and $U$ ([Section 1.1](#11-openmp)). `S.factor` reports `subtrees`, `top_nodes`, `top_chains`, `top_levels`, `top_steps` and `top_fraction`. `tree_contained` is `True` when the factors lie in the tree, which they always do by construction. Otherwise the solves would run serially. `S.factor.refactor(A2)` keeps the ordering and the symbolic analysis and repeats only the numeric phase, for a matrix with the same pattern. `S.factor.timings` gives the seconds spent in each phase of the last factorization (`ordering`, `symbolic`, `numeric`, `export`, `partition`).
 
 ### 12.4 Accuracy
 
-The tests solve $-\Delta u = f$ with $u = \sin \pi x \sin \pi y$ for $k = 1$ to $4$ and observe the optimal rates, $k+1$ in $L^2$ and $k$ in $H^1$. The same rates hold with Dirichlet data on two sides, Neumann data on a third and Robin data on the fourth, and for $u - \Delta u = f$ with a flux written through the normal. On a curved domain the boundary is the polygon of the mesh, which limits the accuracy to second order whatever $k$ is. Curved (isoparametric) elements are the next step.
+The tests solve $-\Delta u = f$ with $u = \sin \pi x \sin \pi y$ for $k = 1$ to $4$ and observe the optimal rates, $k+1$ in $L^2$ and $k$ in $H^1$. The same rates hold with Dirichlet data on two sides, Neumann data on a third and Robin data on the fourth, and for $u - \Delta u = f$ with a flux written through the normal. On a curved domain the boundary is the polygon of the mesh, which limits the accuracy to second order whatever $k$ is. Curved (isoparametric) elements are not available yet.
 
-**Quadrilaterals.** $-\Delta u = f$ with the rates $k+1$ in $L^2$ for $k = 1$ to $4$ on rectangles, on smoothly distorted non-parallelogram quads, and on `quadrangulate` meshes with holes (1.98, 3.11, 4.07 for $k = 1, 2, 3$). Taylor-Hood $Q_2/Q_1$ Stokes converges at 3 (velocity) and 2 (pressure). The cylinder benchmark of [Section 12.5](#125-systems-vector-fields-and-several-unknowns) on a quad mesh from the same refined triangulation gives $c_D = 5.5763$, $c_L = 0.01058$ and $\Delta p = 0.1175$.
+**Quadrilaterals.** The same problem converges at the rate $k+1$ in $L^2$ for $k = 1$ to $4$ on rectangles, on smoothly distorted non-parallelogram quads, and on `quadrangulate` meshes with holes (1.98, 3.11, 4.07 for $k = 1, 2, 3$). Taylor-Hood $Q_2/Q_1$ Stokes converges at 3 (velocity) and 2 (pressure). The cylinder benchmark of [Section 12.5](#125-systems-vector-fields-and-several-unknowns) on a quad mesh from the same refined triangulation gives $c_D = 5.5763$, $c_L = 0.01058$ and $\Delta p = 0.1175$.
 
 ### 12.5 Systems: vector fields and several unknowns
 
@@ -1329,7 +1486,7 @@ uh, ph = w.split()
 | `outer(a, b)`, `transpose(A)`, `A.T`, `sym(A)`, `skew(A)`, `tr(A)`, `Identity(2)` | the usual |
 | `as_vector([...])`, `as_matrix([[...], [...]])`, `u[i]`, `A[i, j]` | building and indexing |
 
-Linear elasticity then reads as on paper:
+Linear elasticity is written the same way:
 
 ```python
 eps = lambda z: fd.sym(fd.grad(z))
@@ -1413,7 +1570,7 @@ R = fd.form((-nu * fd.inner(fd.grad(uw), fd.grad(v)) - fd.dot(fd.dot(fd.grad(uw)
 irk = fd.IRK(fd.form(fd.dot(u, v) * fd.dx), R, dt, "radau", 2, time=t, dirichlet=[Uc, None])
 ```
 
-**Accuracy.** The heat equation with a cubic solution (exact in P3) and data $g(x, y, t)$ on the whole boundary gives the temporal rates of the 1D test of [Section 7.6](#76-implicit-runge-kutta-time-stepping-and-algebraic-systems), with the same order reduction from data in time: Gauss 1 1.9, Gauss 2 3.7, Radau 2 2.8, Radau 3 4.0. The Taylor-Green vortex with Radau 2 converges at about 2.8 in the velocity, Radau 3 at 4.2.
+**Accuracy.** The heat equation with a cubic solution (exact in P3) and data $g(x, y, t)$ on the whole boundary gives the temporal rates of the 1D test of [Section 7.6](#76-implicit-runge-kutta-time-stepping-and-algebraic-systems), with the same order reduction from data in time: 1.9 for Gauss with 1 stage, 3.7 for Gauss with 2, 2.8 for Radau IIA with 2 and 4.0 for Radau IIA with 3. For the Taylor-Green vortex the velocity converges at a rate of about 2.8 with 2 stages of Radau IIA and 4.2 with 3.
 
 ### 12.7 Files: VTK output and Gmsh import
 
@@ -1471,14 +1628,14 @@ The matrix is symmetric and indefinite, so `solver()` picks the pivoting sparse 
 E = fd.FunctionSpace(m, "N1curl", 2, bc="dirichlet")
 u, v = fd.TrialFunction(E), fd.TestFunction(E)
 r = fd.eigs(fd.curl(u) * fd.curl(v) * fd.dx, fd.dot(u, v) * fd.dx, k=12, sigma=5.5)
-r.values            # 1, 1, 2, 4, 4, 5, 5, 8, 9, 9, 10, 10 to 5e-4 on 16 x 16 squares
+np.sort(r.values)   # 1, 1, 2, 4, 4, 5, 5, 8, 9, 9, 10, 10 to 5e-4 on 16 x 16 squares
 ```
 
 $\sigma = 5.5$ sits inside the spectrum of interest, so the kernel (the eigenvalue 0, of large multiplicity) is farther from the shift than every eigenvalue below 11 ([Section 7.10](#710-eigenproblems)). The error decreases as $h^{2k}$ (0.37 to 0.094 for $k = 1$, and $6.9\cdot10^{-3}$ to $4.6\cdot10^{-4}$ for $k = 2$ from $8\times8$ to $16\times16$ squares), and no spurious value appears. With free sides the nonzero eigenvalues are $m^2+n^2$ with $m, n \ge 1$ ($2, 5, 5, 8, \dots$).
 
 ### 12.9 Discontinuous Galerkin on triangles
 
-`fd.DGSpace(m, k)` on a `Mesh2D` is broken $P_k$, $k \ge 0$ ([Section 11.4](#114-raviart-thomas-nédélec-and-broken-p_k)). Forms couple its triangles through the interior-facet measure `dS`, as in 1D ([Section 6.10](#610-interior-facets-ds-jump-avg)). On a facet between the triangles $K^-$ and $K^+$, `u('-')` and `u('+')` are the two traces, `fd.jump(u)` is $u^- - u^+$, `fd.avg(u)` is $(u^- + u^+)/2$, and `n('-')` is the unit normal pointing out of $K^-$, with `n('+')` $= -$`n('-')`. `fd.jump(u, n)` is UFL's $u^- n^- + u^+ n^+$. In a `dS` term the test and trial functions, broken fields, derivatives and the normal must carry a side. A continuous field may appear unrestricted. Which triangle of a facet is `'-'` is a fixed choice of the mesh (the lower cell index), and a flux written with `n('-')` and `jump` is the same whichever it is.
+`fd.DGSpace(m, k)` on a `Mesh2D` is broken $P_k$, $k \ge 0$ ([Section 11.4](#114-raviart-thomas-nédélec-and-broken-p_k)). Forms couple its triangles through the interior-facet measure `dS`, as in 1D ([Section 6.10](#610-interior-facets-ds-jump-avg)). On a facet between the triangles $K^-$ and $K^+$, `u('-')` and `u('+')` are the two traces, `fd.jump(u)` is $u^- - u^+$, `fd.avg(u)` is $(u^- + u^+)/2$, and `n('-')` is the unit normal pointing out of $K^-$. `n('+')` is its opposite. `fd.jump(u, n)` is UFL's $u^- n^- + u^+ n^+$. In a `dS` term the test and trial functions, broken fields, derivatives and the normal must carry a side. A continuous field may appear unrestricted. Which triangle of a facet is `'-'` is a fixed choice of the mesh (the lower cell index), and a flux written with `n('-')` and `jump` is the same whichever it is.
 
 `fd.abs`, `fd.sign`, `fd.max_value` and `fd.min_value` complete the language for numerical fluxes. Their derivatives are taken symbolically ($|z|' = \mathrm{sign}\, z$), so `jacobian`, `fd.newton` and `fd.IRK` work with them. The upwind flux for $u_t + \nabla\cdot(\mathbf{b} u) = 0$ is
 
@@ -1494,7 +1651,7 @@ rk = fd.SSPRK(fd.form(u * v * fd.dx), fd.form(a), dt, order=3)
 
 With $u_0 = \sin 2\pi x \sin 2\pi y$ up to $t = 0.25$, the $L^2$ error converges at rate $k + 1$ (1.99, 2.99 and 3.98 for $k = 1, 2, 3$ between $16 \times 16$ and $32 \times 32$ squares), and the mass is conserved to $10^{-17}$. On distorted meshes with inflow data through `ds` (`fd.min_value(dot(b, n), 0) * g * v * ds`, outflow `fd.max_value(dot(b, n), 0) * u * v * ds`) the rate is the same. The mass matrix is block diagonal, so its sparse Cholesky factor has no fill and `fd.SSPRK` (which takes a 2D `SparseMatrix` or form) costs one assembly and one cheap solve per stage. `fd.IRK` works too.
 
-**Periodic sides.** `periodic=[(a, b)]` joins every edge of side $b$ to the edge of side $a$ it is a translate of, as interior facets with the '+' side moved by the shift. Unlike `LagrangeSpace` (which identifies nodes) no degree of freedom is shared. `V.n_periodic_facets` counts them, and the vertex patches of the limiter are joined across the sides too.
+**Periodic sides.** `periodic=[(a, b)]` joins every edge of side $b$ to the edge of side $a$ it is a translate of, as interior facets with the '+' side moved by the shift. No degree of freedom is shared, unlike in `LagrangeSpace`, which identifies nodes. `V.n_periodic_facets` counts them, and the vertex patches of the limiter are joined across the sides too.
 
 **`fd.VertexLimiter(V)`** is the vertex-based limiter of Kuzmin (2010), for `SSPRK(..., limiter=lim)`. On each triangle the linear part of the solution, its $L^2$ projection onto $P_1$, is scaled about the cell mean by the largest $\alpha \in [0, 1]$ that keeps its three vertex values between the smallest and the largest mean of the triangles around each vertex. For $P_1$ this is Kuzmin's limiter. For $k \ge 2$ a triangle with $\alpha < 1$ is replaced by its limited linear part, and the others keep every mode. The means never change, so mass is conserved, and there is no parameter. Like any such limiter, it also clips smooth extrema and a linear field near the boundary. The error there is then of first order. On a `ProductSpace` it limits every DG field one by one (`fields=` picks some). Limiting in characteristic variables is not provided. When a square of height 1 is advected on $32 \times 32$ squares, the unlimited $P_2$ solution reaches $[-0.11, 1.19]$, and the limited one keeps every mean in $[0, 1]$, with the mass conserved to $10^{-15}$. `V.cell_means(c)` gives the means. The limiting runs in C++ (`fe/limiters.hpp`), in parallel over the triangles.
 
@@ -1522,3 +1679,173 @@ rk = fd.SSPRK(M, R, dt, order=3, limiter=fd.VertexLimiter(W))
 
 For the dam break $h = 2$ for $x < 5$ and $h = 1$ beyond, in the channel $[0, 10] \times [0, 1]$ up to $t = 0.5$, the depth matches Stoker's exact solution with an $L^1$ error of $0.117$, $0.060$ and $0.030$ on $50 \times 5$, $100 \times 10$ and $200 \times 20$ squares (first order, as a shock allows), stays in $[1, 2]$ without over- or undershoots, and conserves the mass to $10^{-13}$. The transverse momentum, which the diagonals of the mesh excite, decreases at the same rate. Field values and shared subexpressions such as the wave speed are evaluated once per assembly. The tests also check the Jacobian of a nonlinear facet residual against finite differences. The facet assembly adds its contributions in facet order, so its result does not depend on the number of threads (1 and 4 threads agreed bit for bit on 19 040 facets).
 
+## 13. Tensor-product spaces on rectangles
+
+`fd.TensorSpace(Vx, Vy)` is the tensor product of two one-dimensional spaces on a rectangle. Its functions are
+
+$$
+u(x, y) = \sum_{i, j} U_{ij}\, \phi_i(x)\, \psi_j(y),
+$$
+
+with $\phi_i$ the basis of `Vx` and $\psi_j$ the basis of `Vy`. Each direction is a `SplineSpace` or a `LagrangeSpace` of any degree, with its own grid and its own end conditions, so the four sides of the rectangle take the conditions of the two 1D spaces. Two Lagrange spaces of degree $k$ give the $Q_k$ element, and two spline spaces give tensor-product splines.
+
+These spaces are separate from the spaces on meshes of [Section 11](#11-spaces-in-two-dimensions) and [Section 12](#12-finite-elements-in-two-dimensions). Nothing is tabulated or assembled in two dimensions. A function is the array $U$ of its coefficients, an operator is a short sum of Kronecker products of 1D matrices, and every operation is 1D work along the lines of the grid, first in one direction and then in the other. Problems with constant coefficients have exact solvers built on transforms and banded solves ([Section 13.2](#132-solvers)).
+
+The interface covers linear problems through `fd.solve`, explicit time stepping through `fd.ERK`, and output for ParaView. [Section 13.5](#135-what-is-not-there-yet) lists what is missing.
+
+```python
+x, y = np.linspace(0, 1, 33), np.linspace(0, 2, 65)
+Vx = fd.SplineSpace(x, 3, bc="dirichlet")
+Vy = fd.SplineSpace(y, 3, bc="dirichlet")
+W = fd.TensorSpace(Vx, Vy)                        # W.shape = (Vx.dim, Vy.dim), W.dim their product
+
+u, v = fd.TrialFunction(W), fd.TestFunction(W)
+f = 1.25*np.pi**2*fd.sin(np.pi*fd.x)*fd.sin(np.pi*fd.y/2)
+uh = fd.solve(fd.dot(fd.grad(u), fd.grad(v))*fd.dx, f*v*fd.dx)   # -Laplace(u) = f with u = 0 on the sides
+
+uh.array                                          # the coefficients U, shape W.shape
+uh(xs, ys)                                        # values on the grid xs x ys, shape (len(xs), len(ys))
+uh.at(points)                                     # values at an (n, 2) array of points
+uh.plot()                                         # kind="pcolormesh", "contourf", "contour" or "surface"
+```
+
+### 13.1 The space and its operators
+
+`fd.TensorSpace(Vx, Vy, quad=None)` takes the two 1D spaces. `quad` is the number of Gauss points per cell in each direction, a number or a pair. The default is the degree plus one, which is exact for the mass matrix. Take more for nonlinear terms.
+
+| member | returns | meaning |
+|---|---|---|
+| `W.shape`, `W.dim` | `(nx, ny)`, int | The dimensions of the two 1D spaces, and their product. |
+| `W.mass()`, `W.stiffness()` | `KroneckerOperator` | $M_x \otimes M_y$ and $K_x \otimes M_y + M_x \otimes K_y$. |
+| `W.operator(terms)` | `KroneckerOperator` | $\sum_t c_t\, A^x_t \otimes A^y_t$ for terms `(c, Ax, Ay)`, with `Ax` and `Ay` matrices of 1D forms on `Vx` and `Vy`. |
+| `W.variable_operator(terms)` | an operator without a matrix | $\sum_t \int c_t(x, y)\, \partial_x^{a_x} \partial_y^{a_y} u\; \partial_x^{b_x} \partial_y^{b_y} v$ for terms `(c, (ax, ay), (bx, by))`, or `(c, (ax, ay))` when the test function has the same orders. `c` is a number, a callable `c(x, y)` or an array at the quadrature points. |
+| `W.load(f, dx=0, dy=0)` | array `(nx, ny)` | $\int f\, \partial_x^{dx} \phi_i\, \partial_y^{dy} \psi_j$. `f` is a callable `f(x, y)`, a number or an array at the quadrature points. |
+| `W.values(U, dx=0, dy=0)` | array `W.quad_shape` | The function with coefficients `U`, or a derivative of it, at the quadrature points. |
+| `W.evaluate(U, xs, ys, dx=0, dy=0)` | array `(len(xs), len(ys))` | The same on the grid of points `xs` × `ys`. |
+| `W.project(f)` | array `(nx, ny)` | The coefficients of the $L^2$ projection of `f`. |
+| `W.integrate(f)` | float | The integral over the rectangle of a callable or of an array at the quadrature points. |
+| `W.at_quad(f)`, `W.quad_points()` | array, pair of arrays | `f(x, y)` at the quadrature points, and the points of the two directions. |
+| `W.unconstrained` | `TensorSpace` | The space of the same two 1D spaces with nothing built in, which holds boundary data. |
+
+```python
+Wq = fd.TensorSpace(Vx, Vy, quad=5)               # 5 Gauss points per cell and direction, for nonlinear terms
+A = W.mass() + 0.1*W.stiffness()                  # a KroneckerOperator
+S = A.solver()                                    # its solver (Section 13.2)
+U = S.solve(W.load(lambda x, y: x*y))             # the load of f(x, y), then the coefficients of the solution
+R = A @ U                                         # the operator applied, without a 2D matrix
+w = W.values(U)                                   # at the quadrature points
+wx = W.values(U, dx=1)                            # the x derivative there
+b = W.load(w*wx)                                  # a nonlinear term, formed at the points
+W.integrate(w**2)                                 # an integral over the rectangle
+```
+
+An operator with other 1D matrices is built from 1D forms. An advection term $\int u_x v$ needs the matrix of $\int \phi_j' \phi_i$ in $x$ and the mass matrix in $y$.
+
+```python
+p, q = fd.TrialFunction(Vx), fd.TestFunction(Vx)
+r, s = fd.TrialFunction(Vy), fd.TestFunction(Vy)
+Cx = fd.form(fd.D(p)*q*fd.dx).assemble()
+My = fd.form(r*s*fd.dx).assemble()
+B = W.mass() + 0.1*W.stiffness() + W.operator([(1.0, Cx, My)])
+```
+
+`A.tocsr()` assembles the sparse matrix of a `KroneckerOperator` in two dimensions, for checks.
+
+### 13.2 Solvers
+
+`A.solver(method="auto", tol=1e-12, maxiter=500, lines=None, dense_limit=None)` returns the solver of a `KroneckerOperator`, and `S.solve(F)` the coefficients for a load `F`.
+
+| `method` | what it does | for |
+|---|---|---|
+| `"product"` | 1D solves in each direction, exact | one term $A^x \otimes A^y$, such as the mass matrix, on any grid |
+| `"direct"` | exact and without iteration, with each direction treated as in the next table | a sum of terms with constant coefficients |
+| `"transform"` | conjugate gradients with a transform preconditioner | a symmetric positive definite operator on any grid |
+| `"gmres"` | GMRES, preconditioned by the solver of the operator with the symmetric parts of its 1D matrices | a nonsymmetric operator |
+
+`"auto"` takes `"product"` for one term and `"direct"` whenever it applies. Otherwise it takes `"transform"`, or `"gmres"` for a nonsymmetric operator. `S.method` tells what was taken, and `S.direct_refusal` why the direct method was not.
+
+The direct method treats each direction in one of three ways, which `S.lines` reports as a pair.
+
+| line | the direction is | it needs |
+|---|---|---|
+| `"transform"` | reduced by sine, cosine or Fourier transforms | a uniform grid, and one of three kinds of space: Lagrange elements of any degree with Dirichlet or free ends, a periodic space (splines of any degree too), or splines with the reflection ends `"even"` and `"odd"` ([Section 4](#4-boundary-conditions)) |
+| `"dense"` | reduced by a dense generalized eigenproblem, solved once | nothing, so any grid, end conditions and degree. The cost is cubic in the unknowns of that direction, so it is for a direction of moderate length |
+| `"banded"` | kept, and a banded system is solved for each mode of the other direction | one direction at most. Its matrices may be nonsymmetric, as with advection, and there may be any number of them |
+
+A reduced direction has symmetric 1D matrices, at most two different ones (mass and stiffness, in any combination and with any coefficients), one of them positive definite. By default the transforms are taken where the spaces have them and the other direction keeps the banded solves. Without transforms the shorter direction is reduced densely when it has at most `dense_limit` unknowns, 1000 by default. `lines=("dense", "banded")` chooses the treatment of each direction.
+
+For the common spaces this gives the following.
+
+- **Lagrange elements on uniform grids, periodic splines and reflection splines.** Transforms in both directions, so a solve is exact and costs a few fast transforms.
+- **Splines with Dirichlet or free ends.** A dense reduction of one direction and banded solves in the other, exact. Beyond `dense_limit` unknowns in the shorter direction `"auto"` falls back to conjugate gradients, whose number of iterations on a uniform grid does not grow with the grid.
+- **Mixed cases.** A periodic or Lagrange direction is transformed and a spline direction is kept banded.
+- **Advection in one direction.** That direction is kept banded and solved by LU, and the solve stays exact.
+
+**Refinement.** The transform reduction of Lagrange elements of degree 2 or more measures its blocks numerically, which loses some accuracy in the smooth part of a solution on fine grids. A solver is therefore tested on a smooth solution when it is built, and if the error of that test is too large, every solve gets one step of iterative refinement. `S.refine` is the number of steps and `S.test_error` the error of the test.
+
+**Singular operators.** A stiffness operator with free or periodic sides all around has the constants in its null space. The solver finds that (`S.singular`, `S.nullspace`), removes from the right-hand side its component along the null vector (`S.inconsistency` is its size), and returns the solution that is $L^2$-orthogonal to the null function, the one with zero mean.
+
+**Iterative methods.** After a solve `S.iterations`, `S.residual` (the relative residual $\|F - AU\| / \|F\|$) and `S.converged` report it. `tol` and `maxiter` are their limits.
+
+**Variable coefficients.** `W.variable_operator(...)` has no matrix. A product with it is `values`, a multiplication at the quadrature points and `load`. Its `solver()` is conjugate gradients, preconditioned by the solver of the operator with every coefficient replaced by its mean. The number of iterations grows with the variation of the coefficients and not with the grid.
+
+```python
+c = lambda x, y: 1 + x*y
+B = W.variable_operator([(c, (1, 0)), (c, (0, 1)), (1.0, (0, 0))])     # int c grad u . grad v + u v
+S = B.solver()
+U = S.solve(W.load(lambda x, y: np.sin(np.pi*x)))
+S.iterations, S.converged
+```
+
+### 13.3 Forms, Functions and boundary data
+
+The form language works on a tensor space with `fd.TrialFunction(W)`, `fd.TestFunction(W)`, `fd.Function(W)` and `fd.form`. Expressions are built from numbers, `fd.x`, `fd.y`, `fd.Constant`, Functions, the pointwise functions `fd.sin`, `fd.exp` and the others, and NumPy functions such as `np.tanh(w)`. Derivatives are `fd.Dx(e, 0)`, `fd.Dx(e, 1)`, `fd.grad(e)`, `e.dx()` and `e.dy()`, with `fd.dot` and `fd.inner` for gradients. The measure is `fd.dx`.
+
+```python
+w = fd.Function(W)                                # a TensorFunction, zero
+w.project(lambda x, y: np.sin(np.pi*x)*y)         # L2 projection
+a = fd.form((u*v + 0.1*fd.dot(fd.grad(u), fd.grad(v)))*fd.dx)
+L = fd.form((1 + w)*fd.sin(fd.x)*fd.Dx(v, 0)*fd.dx)             # w is read at every assemble()
+uh = fd.solve(a, L)                               # zero on the Dirichlet sides
+ug = fd.solve(a, L, dirichlet=lambda x, y: 1 + x) # u = g on the Dirichlet sides
+energy = fd.form(0.5*w**2*fd.dx).assemble()       # a float
+```
+
+- **Forms.** `assemble()` of a rank-0 form gives a float, and of a rank-1 form the array of shape `W.shape`. A bilinear form whose coefficients are all numbers gives a `KroneckerOperator`, with the solvers of [Section 13.2](#132-solvers). One whose coefficients depend on $x$, $y$ or on Functions gives the operator without a matrix, which is solved by conjugate gradients. `fd.solve(a, L)` works with both.
+- **Functions.** `w.array` is the coefficient array of shape `W.shape`, writable in place, and `w.vector` is the same as one vector. `w.project(g)`, `w.assign(other)` and `w.copy()` set and copy it. `w(xs, ys, dx=0, dy=0)` evaluates on a grid of points, `w.at(points)` at given points and `w.values(dx, dy)` at the quadrature points, and `w.integral()` integrates.
+- **Boundary data.** The Dirichlet sides are those whose 1D space has `bc="dirichlet"`. `fd.solve(a, L, dirichlet=g)` takes a number or a callable `g(x, y)`, interpolates it along each Dirichlet side in the 1D space of that side, and returns a Function of `W.unconstrained`. On the other sides the natural condition holds with zero data.
+- **Where the work is done.** The expressions are evaluated at the quadrature points with NumPy. The loads, the operators and the solves are C++.
+
+### 13.4 Time stepping and output
+
+`fd.ERK` with forms on a tensor space advances $M w' = F(w)$ by the explicit methods of [Section 7.9](#79-classical-explicit-runge-kutta).
+
+```python
+M = fd.form(u*v*fd.dx)
+F = fd.form(-(fd.Dx(w, 0) + 0.5*fd.Dx(w, 1))*v*fd.dx)           # written in the unknown w
+rk = fd.ERK(M, F, dt, "rk4", unknown=w)
+for n in range(nsteps):
+    rk.step()                                     # advances w in place, and rk.t
+
+rk = fd.ERK([M, M], [F1, F2], dt, "rk4", unknown=[eta, q])      # a system, one mass form per field
+fd.write_vtk("out.vtr", eta, q)                   # a rectilinear grid for ParaView
+series = fd.VTKSeries("run.pvd")
+series.write(rk.t, eta, q)
+```
+
+- **Mass and right-hand side.** The mass forms have constant coefficients, and their solvers are set up once. The right-hand sides are linear forms written in the unknown Functions and are assembled again at every stage. A callable that returns the load array is accepted in place of a form.
+- **Steps.** `step()` takes no Function, since the unknowns are given once. `step(dt)` takes one step of another size.
+- **Systems.** A system has one mass form per field, so its mass matrix is block diagonal. The fields may live in different tensor spaces on the same grids, with the same quadrature points.
+- **Mass solver.** `solver=dict(method="transform", tol=1e-10)` passes options to the mass solvers. An iterative mass solver starts from the solution of the previous stage.
+- **Output.** `fd.write_vtk` and `fd.VTKSeries` write tensor Functions as a rectilinear grid, a `.vtr` file, sampled at `samples` points per cell and direction. The default is the highest degree among the fields.
+
+### 13.5 What is not there yet
+
+- Boundary integrals. There is no `fd.ds`, so Robin conditions and natural data other than zero cannot be written.
+- `fd.IRK`, `fd.SSPRK`, `fd.newton` and `fd.eigs` on tensor spaces, and the arguments `relax=` and `time=` of `fd.ERK`.
+- The keyword overrides of `assemble`.
+- Dirichlet data on a side whose 1D space is clamped or odd.
+- Coupled systems whose left side is not block diagonal.
+- Mapped geometries and three dimensions.
+
+Until then such problems on a rectangle go through `fd.rectangle_quad_mesh` or `fd.rectangle_mesh` and the spaces of [Section 11](#11-spaces-in-two-dimensions).

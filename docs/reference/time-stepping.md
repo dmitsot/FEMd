@@ -182,12 +182,12 @@ data on the built-in boundary conditions (manual, Sections [7.6](../manual.md#76
 | `time` | `Constant` or `None` | `None` | The Constant that stands for $t$ in the forms of `rhs`. Set to the stage time before each evaluation of $f$ and $f'$, and to the new time after each step. |
 | `t0` | float | `0.0` | The initial time. |
 | `left`, `right` | number, tuple, callable of $t$, or `None` | `None` | Data on the conditions built into $V$ at each end, one value per built-in functional. On a `ProductSpace`, a list with one such entry per field (`None` for none). The state is then a Function of `V.unconstrained` carrying the data, and the stages solve $M c' = f(t, u_g + Pc) - M u_g'$ for the coefficients in $V$. The derivative of callable data is taken by the complex step, or by a central difference when the callable refuses a complex $t$. Without them, the data given with the space are used, if any. |
-| `newton` | str | `"exact"` | `"exact"` re-evaluates the stage Jacobian at every iteration. `"simplified"` factors it once per step at $u^n$. `"frozen"` keeps that factorization from step to step and renews it as `refresh` says, or at once when Newton fails. A misspelled mode raises `ValueError` naming the closest one. |
+| `newton` | str | `"exact"` | `"exact"` re-evaluates the stage Jacobian at every iteration. `"simplified"` factors it once per step at $u^n$. `"frozen"` keeps that factorization from step to step and renews it as `refresh` says, or at once when Newton fails. In these two modes the stage matrix is solved as $s$ banded systems of size $n$, one per eigenvalue of the Butcher matrix (`stage_kinds`). A misspelled mode raises `ValueError` naming the closest one. |
 | `tol`, `rtol` | float | `1e-12`, `0` | Absolute and relative tolerances on the stage residual. |
 | `xtol` | float | `1e-12` | Step-based stopping test of `newton_system`, which ends the iteration at the round-off floor. `0` switches it off. |
 | `maxiter` | int | `20` | Newton iterations per step. |
 | `line_search` | bool | `False` | Armijo backtracking in the stage solve: the Newton step is halved until the stage residual decreases. |
-| `backend` | `Solver` or name | `"Auto"` | Backend for the stage Jacobian. |
+| `backend` | `Solver` or name | `"Auto"` | Backend for the stage Jacobian. Anything but `"Auto"` keeps the one banded matrix of size $sn$ in every mode. |
 | `refresh` | `"auto"` or int | `"auto"` | With `newton="frozen"`, when to factor anew at the next step. `"auto"`: after a step with more than `maxiter // 2` iterations, or after a step on an older factorization with more than the last new one's count plus half of it (at least 2 more). An int `k`: after a step with more than `k` iterations. The same rule in 1D and 2D. |
 | `relax`, `relax_solver`, `relax_tol`, `relax_maxiter`, `relax_time`, `relax_conserved`, `relax_reference`, `relax_floor`, `relax_atol` | as in `ERK` (G.10) | `None`, ... | Relaxation (RRK) of the converged stages, not with boundary data ([manual, Section 7.9](../manual.md#79-classical-explicit-runge-kutta)). |
 
@@ -204,6 +204,7 @@ data on the built-in boundary conditions (manual, Sections [7.6](../manual.md#76
 | `history` | attribute | list of int | Newton iterations of each step. |
 | `gamma`, `relax_info` | attribute | float, `RelaxInfo` | The relaxation of the last step ([G.10a](#g10a-relaxinfo)). |
 | `factorizations` | attribute | int | Factorizations of the stage Jacobian so far. |
+| `stage_kinds` | attribute | list of str or `None` | The banded systems of the last factorization with `"simplified"` or `"frozen"`: `"band"` for a real eigenvalue of the Butcher matrix, `"complex band"` for a conjugate pair. `None` when the stage matrix is the one banded matrix of size $sn$. |
 | `refresh` | attribute | `"auto"` or int | The `refresh=` rule, can be changed between steps. |
 | `A`, `b`, `c` | attribute | arrays | The Butcher tableau. |
 | `s` | attribute | int | Number of stages. |
@@ -333,6 +334,7 @@ part. Members as for `TVBLimiter`: `lim(u)` (in place), `limit(c)` (a copy), `tr
 ### G.10 `ERK(M, rhs, dt, method="rk4", *, unknown=None, time=None, t0=0.0, backend="Auto", solver_options=None, relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20, relax_time="idt", relax_conserved=False, relax_reference="initial", relax_floor=64.0, relax_atol=0.0)`
 
 Explicit Runge-Kutta stepper for $M u' = f(t, u)$ ([manual, Section 7.9](../manual.md#79-classical-explicit-runge-kutta)).
+With forms on a `TensorSpace` it returns a `TensorERK`, which has other arguments ([M.6](tensor.md#m-tensor-product-spaces)).
 
 **Inputs**
 

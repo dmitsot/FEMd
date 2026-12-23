@@ -25,6 +25,7 @@
 #define FEMD_OMP_THRESHOLD 4096
 #endif
 
+#include <complex>
 #include <cstddef>
 #include <vector>
 #if defined(__x86_64__) || defined(_M_X64)
@@ -57,12 +58,68 @@
 
 // Inside a function body: no fused multiply-adds in this scope.  Clang (Apple's included) may
 // fuse a*b + c into one rounding and decides per loop whether to, so two loops that add the same
-// products in the same order could round differently; GCC under -std=c++17 never fuses.  Used
-// where two code paths are promised to give the same bits (the banded matvec).
+// products in the same order could round differently.  Used where two code paths are promised to
+// give the same bits (the banded matvec) and where the rounding of a sum matters (the derivatives
+// of the basis functions).
 #if defined(__clang__)
 #  define FEMD_NO_FP_CONTRACT _Pragma("clang fp contract(off)")
 #else
 #  define FEMD_NO_FP_CONTRACT
+#endif
+
+// GCC has no such pragma.  It never fuses on plain x86-64, which has no FMA instructions, but it
+// does wherever the target has them (aarch64, x86-64 with -mfma or -march=native): its default
+// for C++ is -ffp-contract=fast, whatever -std is.  There FEMD_GCC_FUSES is 1, and every product
+// that feeds a sum inside a scope marked FEMD_NO_FP_CONTRACT is written FEMD_PRODUCT(a, b): the
+// product passes through an empty asm statement that keeps it in a register, so GCC sees a value
+// of its own and cannot merge the multiplication into the addition.  No instruction is added.
+// On every other compiler and target FEMD_PRODUCT(a, b) is the plain (a) * (b), the same
+// expression as before, so clang (under the pragma) and GCC on x86-64 compile what they always
+// did.  The two macros go together: a scope marked FEMD_NO_FP_CONTRACT uses FEMD_PRODUCT for the
+// products of its sums.  FEMD_UNFUSED(v) is the same barrier for a product already formed (the
+// vector products of dot_chunk).  The global -ffp-contract=off (FEMD_STRICT_FP, make STRICT_FP=1)
+// is no longer needed for these scopes, and it is slow in the dense kernels of the sparse
+// factorizations.  Define FEMD_ALLOW_FUSED to switch the barriers off.
+#if defined(__GNUC__) && !defined(__clang__) && defined(__FP_FAST_FMA) && !defined(FEMD_ALLOW_FUSED)
+#  define FEMD_GCC_FUSES 1
+#else
+#  define FEMD_GCC_FUSES 0
+#endif
+
+#if FEMD_GCC_FUSES
+namespace femd {
+namespace detail {
+/// @brief v, kept in a floating-point register as a value of its own (GCC with FMA instructions).
+inline double unfused(double v)
+{
+#if defined(__aarch64__)
+    __asm__("" : "+w"(v));
+#elif defined(__x86_64__)
+    __asm__("" : "+x"(v));
+#else
+    volatile double t = v;                           // any other target: through memory
+    v = t;
+#endif
+    return v;
+}
+#if defined(__aarch64__)
+inline float64x2_t unfused(float64x2_t v) { __asm__("" : "+w"(v)); return v; }
+#elif defined(__x86_64__)
+inline __m128d unfused(__m128d v) { __asm__("" : "+x"(v)); return v; }
+#endif
+/// @brief a * b as a value of its own, which GCC cannot merge into a later addition.
+inline double unfused_product(double a, double b) { return unfused(a * b); }
+inline std::complex<double> unfused_product(const std::complex<double> &a, double b)
+{
+    return std::complex<double>(unfused(a.real() * b), unfused(a.imag() * b));
+}
+} // namespace detail
+} // namespace femd
+#  define FEMD_PRODUCT(a, b) (::femd::detail::unfused_product((a), (b)))
+#  define FEMD_UNFUSED(v) (::femd::detail::unfused(v))
+#else
+#  define FEMD_PRODUCT(a, b) ((a) * (b))
+#  define FEMD_UNFUSED(v) (v)
 #endif
 
 namespace femd {
@@ -140,27 +197,27 @@ inline double dot_chunk(const double *x, const double *y, std::size_t lo, std::s
     __m128d a0 = _mm_setzero_pd(), a1 = a0, a2 = a0, a3 = a0;
     for (; i + 8 <= hi; i += 8)
     {
-        a0 = _mm_add_pd(a0, _mm_mul_pd(_mm_loadu_pd(x + i),     _mm_loadu_pd(y + i)));
-        a1 = _mm_add_pd(a1, _mm_mul_pd(_mm_loadu_pd(x + i + 2), _mm_loadu_pd(y + i + 2)));
-        a2 = _mm_add_pd(a2, _mm_mul_pd(_mm_loadu_pd(x + i + 4), _mm_loadu_pd(y + i + 4)));
-        a3 = _mm_add_pd(a3, _mm_mul_pd(_mm_loadu_pd(x + i + 6), _mm_loadu_pd(y + i + 6)));
+        a0 = _mm_add_pd(a0, FEMD_UNFUSED(_mm_mul_pd(_mm_loadu_pd(x + i),     _mm_loadu_pd(y + i))));
+        a1 = _mm_add_pd(a1, FEMD_UNFUSED(_mm_mul_pd(_mm_loadu_pd(x + i + 2), _mm_loadu_pd(y + i + 2))));
+        a2 = _mm_add_pd(a2, FEMD_UNFUSED(_mm_mul_pd(_mm_loadu_pd(x + i + 4), _mm_loadu_pd(y + i + 4))));
+        a3 = _mm_add_pd(a3, FEMD_UNFUSED(_mm_mul_pd(_mm_loadu_pd(x + i + 6), _mm_loadu_pd(y + i + 6))));
     }
     _mm_storeu_pd(s, a0); _mm_storeu_pd(s + 2, a1); _mm_storeu_pd(s + 4, a2); _mm_storeu_pd(s + 6, a3);
 #elif defined(__aarch64__) || defined(_M_ARM64)
     float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0;
     for (; i + 8 <= hi; i += 8)
     {
-        a0 = vaddq_f64(a0, vmulq_f64(vld1q_f64(x + i),     vld1q_f64(y + i)));
-        a1 = vaddq_f64(a1, vmulq_f64(vld1q_f64(x + i + 2), vld1q_f64(y + i + 2)));
-        a2 = vaddq_f64(a2, vmulq_f64(vld1q_f64(x + i + 4), vld1q_f64(y + i + 4)));
-        a3 = vaddq_f64(a3, vmulq_f64(vld1q_f64(x + i + 6), vld1q_f64(y + i + 6)));
+        a0 = vaddq_f64(a0, FEMD_UNFUSED(vmulq_f64(vld1q_f64(x + i),     vld1q_f64(y + i))));
+        a1 = vaddq_f64(a1, FEMD_UNFUSED(vmulq_f64(vld1q_f64(x + i + 2), vld1q_f64(y + i + 2))));
+        a2 = vaddq_f64(a2, FEMD_UNFUSED(vmulq_f64(vld1q_f64(x + i + 4), vld1q_f64(y + i + 4))));
+        a3 = vaddq_f64(a3, FEMD_UNFUSED(vmulq_f64(vld1q_f64(x + i + 6), vld1q_f64(y + i + 6))));
     }
     vst1q_f64(s, a0); vst1q_f64(s + 2, a1); vst1q_f64(s + 4, a2); vst1q_f64(s + 6, a3);
 #else
     for (; i + 8 <= hi; i += 8)
-        for (int k = 0; k < 8; ++k) s[k] += x[i + k] * y[i + k];
+        for (int k = 0; k < 8; ++k) s[k] += FEMD_PRODUCT(x[i + k], y[i + k]);
 #endif
-    for (; i < hi; ++i) s[0] += x[i] * y[i];
+    for (; i < hi; ++i) s[0] += FEMD_PRODUCT(x[i], y[i]);
     return ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
 }
 } // namespace detail

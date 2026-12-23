@@ -57,6 +57,9 @@ public:
     void step(std::vector<double> &u, double t, double dt, Rate &&rate, Limit &&limit)
     {
         const std::size_t n = u.size();
+        const long nl = static_cast<long>(n);
+        const bool par = n > detail::vector_par_threshold;   // as ExplicitRK: the vector updates of a large system
+        (void)par;                                            // unused without OpenMP
         std::vector<double> &k = k_, &u1 = u1_, &u2 = u2_;
         // out = from + h L(tt, from), without the limiter: it is applied to the stage values below,
         // exactly where the Shu-Osher form puts it (after each convex combination)
@@ -64,7 +67,8 @@ public:
             rate(tt, from, k);
             if (k.size() != n) throw std::invalid_argument("SSPRK: the rate returned the wrong length");
             out.resize(n);
-            for (std::size_t q = 0; q < n; ++q) out[q] = from[q] + h * k[q];
+            FEMD_OMP_FOR_IF(par)
+            for (long q = 0; q < nl; ++q) out[q] = from[q] + h * k[q];
         };
         switch (key())
         {
@@ -76,16 +80,19 @@ public:
         case 22:
             euler(u1, u, t, dt); limit(u1);                       // u1 = lim(u0 + dt L(u0))
             euler(u2, u1, t + dt, dt);                            // u1 + dt L(u1)
-            for (std::size_t q = 0; q < n; ++q) u[q] = 0.5 * u[q] + 0.5 * u2[q];
+            FEMD_OMP_FOR_IF(par)
+            for (long q = 0; q < nl; ++q) u[q] = 0.5 * u[q] + 0.5 * u2[q];
             limit(u);
             return;
         case 33:
             euler(u1, u, t, dt); limit(u1);
             euler(u2, u1, t + dt, dt);
-            for (std::size_t q = 0; q < n; ++q) u2[q] = 0.75 * u[q] + 0.25 * u2[q];
+            FEMD_OMP_FOR_IF(par)
+            for (long q = 0; q < nl; ++q) u2[q] = 0.75 * u[q] + 0.25 * u2[q];
             limit(u2);
             euler(u1, u2, t + 0.5 * dt, dt);
-            for (std::size_t q = 0; q < n; ++q) u[q] = u[q] / 3.0 + 2.0 / 3.0 * u1[q];
+            FEMD_OMP_FOR_IF(par)
+            for (long q = 0; q < nl; ++q) u[q] = u[q] / 3.0 + 2.0 / 3.0 * u1[q];
             limit(u);
             return;
         case 43:
@@ -94,7 +101,8 @@ public:
             euler(u1, u, t, h); limit(u1);
             euler(u2, u1, t + h, h); limit(u2);
             euler(u1, u2, t + dt, h);
-            for (std::size_t q = 0; q < n; ++q) u1[q] = 2.0 / 3.0 * u[q] + u1[q] / 3.0;
+            FEMD_OMP_FOR_IF(par)
+            for (long q = 0; q < nl; ++q) u1[q] = 2.0 / 3.0 * u[q] + u1[q] / 3.0;
             limit(u1);
             euler(u, u1, t + h, h); limit(u);
             return;
@@ -106,13 +114,16 @@ public:
             q1 = u; q2 = u;
             double tq = t;
             for (int i = 0; i < 5; ++i) { euler(t_, q1, tq, h); limit(t_); q1.swap(t_); tq += h; }
-            for (std::size_t q = 0; q < n; ++q) q2[q] = q2[q] / 25.0 + 9.0 / 25.0 * q1[q];
-            for (std::size_t q = 0; q < n; ++q) q1[q] = 15.0 * q2[q] - 5.0 * q1[q];
+            FEMD_OMP_FOR_IF(par)
+            for (long q = 0; q < nl; ++q) q2[q] = q2[q] / 25.0 + 9.0 / 25.0 * q1[q];
+            FEMD_OMP_FOR_IF(par)
+            for (long q = 0; q < nl; ++q) q1[q] = 15.0 * q2[q] - 5.0 * q1[q];
             limit(q1);
             tq = t + dt / 3.0;
             for (int i = 0; i < 4; ++i) { euler(t_, q1, tq, h); limit(t_); q1.swap(t_); tq += h; }
             rate(t + dt, q1, k_);
-            for (std::size_t q = 0; q < n; ++q) u[q] = q2[q] + 0.6 * q1[q] + 0.1 * dt * k_[q];
+            FEMD_OMP_FOR_IF(par)
+            for (long q = 0; q < nl; ++q) u[q] = q2[q] + 0.6 * q1[q] + 0.1 * dt * k_[q];
             limit(u);
             return;
         }

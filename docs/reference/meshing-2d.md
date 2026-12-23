@@ -20,6 +20,14 @@ and refines, coarsens and smooths the result ([manual, Section 10](../manual.md#
 | `split_triangles(mesh, triangles)` | function | barycentric $1 \to 3$ split |
 | `bisect_triangles(mesh, triangles, levels=1)` | function | Rivara longest-edge bisection |
 | `refine_triangles(mesh, triangles, ...)` | function | circumcenter insertion with the quality guarantee |
+| `refine_local(mesh, polygon, ...)` | function | refine the part of a mesh that a polygon covers |
+| `refine_to_size(mesh, h, ...)` | function | refine until no edge is longer than $h(x, y)$ |
+| `optimize(mesh, h=None, ...)` | function | move the vertices to make the triangles regular |
+| `refine_uniform(mesh, levels=1)` | function | split every triangle into four similar ones |
+| `refine_graded(mesh, levels=1, ...)` | function | the same with gradual sizes, and finer towards corners |
+| `parallelogram_defect(mesh)` | function | how smoothly a mesh varies |
+| `find_spikes(mesh, min_angle=20.0, *, max_removed=0.05)` | function | the thin triangles in the sharp corners |
+| `remove_spikes(mesh, min_angle=20.0, *, marker=None, max_removed=0.05)` | function | cut them off the domain |
 | `remove_vertices(mesh, vertices, ...)` | function | coarsening: take vertices out and refill the holes |
 | `Domain` | class | the input region, for geometric queries |
 | `orient2d`, `incircle` | function | exact geometric predicates |
@@ -27,7 +35,7 @@ and refines, coarsens and smooths the result ([manual, Section 10](../manual.md#
 Every function that takes a mesh returns a **new** `Mesh2D` and leaves the one
 passed in untouched, since the arrays of a mesh are borrowed views.
 
-### J.1 `triangulate(boundary, holes=None, *, min_angle=20.0, max_area=None, max_edge=None, smooth=0, marker=1, hole_markers=None, vertex_markers=None, edge_markers=None, interior_vertex=False, max_points=500_000, check=False)`
+### J.1 `triangulate(boundary, holes=None, *, min_angle=20.0, max_area=None, max_edge=None, smooth=0, marker=1, hole_markers=None, vertex_markers=None, edge_markers=None, interior_vertex=False, max_points=500_000, check=False, exempt_corners=False)`
 
 **Inputs**
 
@@ -44,6 +52,7 @@ passed in untouched, since the arrays of a mesh are borrowed views.
 | `vertex_markers` | `(n,)` array_like of int | `None` | One marker per outer-boundary vertex, overriding `marker`. Vertices inserted on a segment inherit the marker of the segment's ring. The sides keep `marker`. |
 | `edge_markers` | `(n,)` array_like of int | `None` | One marker per edge of the outer polygon, overriding `marker`. Edge `i` joins `boundary[i]` and `boundary[i+1]`, the last one joins the last vertex and the first. Every side of the mesh on that edge gets the marker, and a boundary vertex takes the marker of the side leaving it counter-clockwise. Not combined with `vertex_markers`. |
 | `interior_vertex` | bool | `False` | Require every triangle to have a vertex off the boundary, so no element has all three vertices constrained. Halves the reachable `min_angle`. |
+| `exempt_corners` | bool | `False` | Mesh a domain with corners sharper than `min_angle` instead of refusing it. Triangles whose smallest angle is at such a corner are left out of the angle test, and all others meet `min_angle`. Adds `report["sharp_corners"]` (vertices) and `report["exempt_triangles"]`. |
 | `max_points` | int | `500_000` | Vertex budget. Refinement stops with `RuntimeError` past it. |
 | `check` | bool | `False` | Run `Mesh2D.validate()` before returning and raise if it reports a fault. |
 
@@ -54,8 +63,10 @@ passed in untouched, since the arrays of a mesh are borrowed views.
 - $34^\circ$ or more raises `ValueError`. Ruppert's proof covers $20.7^\circ$ and
   the algorithm reaches about $33^\circ$ in practice.
 - More than the sharpest corner of the input raises `ValueError` naming that
-  corner, since a triangle filling a corner of angle $\alpha$ cannot have a
-  larger smallest angle.
+  corner, unless `exempt_corners=True`, since a triangle filling a corner of angle $\alpha$ cannot have a
+  larger smallest angle. The angle of the corner itself may be asked for and is
+  met up to $0.1\%$, also when the two sides of the corner differ in length
+  ([manual, Section 10](../manual.md#10-two-dimensional-meshes)).
 - With `interior_vertex=True`, more than **half** the sharpest corner raises
   `ValueError`, since two triangles must then share that corner.
 
@@ -212,6 +223,206 @@ indexed by vertex can be extended rather than re-projected.
 
 `split_triangles` is for splitting one element, not for an adaptive loop (Part
 I, Section 10.2).
+
+### J.6a `refine_local(mesh, polygon, *, max_area=None, max_edge=None, levels=None, method="delaunay", select="intersect", min_angle=None, max_points=500_000, exempt_corners=False)`
+
+Refines the part of a mesh that a polygon covers ([manual, Section
+10.2](../manual.md#102-refining-a-mesh-you-already-have)). The polygon only
+selects triangles and does not become part of the mesh. It may reach over the
+boundary and may contain holes of the mesh.
+
+**Inputs**
+
+| argument | type | default | meaning |
+|---|---|---|---|
+| `mesh` | `Mesh2D` | required | The mesh to refine. A `QuadMesh` raises `TypeError`. |
+| `polygon` | `(n, 2)` array_like, $n \ge 3$ | required | A simple polygon, either winding. A repeated closing vertex is dropped. `fd.circle(cx, cy, r, n)` gives a circle. |
+| `max_area`, `max_edge` | float or `None` | `None` | Refine until every selected triangle has at most this area and no edge longer than this. |
+| `levels` | int or `None` | `None` | Without a size limit, refine every selected triangle this many times. `None` means 1 when no size limit is given. Not together with a size limit. |
+| `method` | str | `"delaunay"` | `"delaunay"`, circumcenter insertion as `refine_triangles`, for a constrained Delaunay mesh. `"bisect"`, Rivara bisection as `bisect_triangles`, for any mesh. |
+| `select` | str | `"intersect"` | `"intersect"` selects a triangle when the polygon covers part of it (more than $10^{-12}$ of the smaller of the two areas, so touching is not enough). `"centroid"` selects it when its centroid is inside. |
+| `min_angle` | float, degrees, or `None` | `None` | Angle bound of the Delaunay method, for the selected triangles and for every triangle that is created. `None` takes the smaller of 20 and 0.999 times the smallest angle of the selected triangles, and 0.999 times the sharpest corner of the domain when the refinement runs into a corner that does not allow more. Not with `method="bisect"`. |
+| `max_points` | int | `500_000` | Vertex budget. |
+| `exempt_corners` | bool | `False` | As for `triangulate`, for `method="delaunay"`. The bound is then `min_angle`, or 20, whatever the selected triangles are. Adds `sharp_corners` to the report. |
+
+**Output.** A new `Mesh2D`, conforming, with the vertex numbering of the input
+extended. `report["refine_local"]` is a dict:
+
+| key | type | meaning |
+|---|---|---|
+| `selected` | int | Triangles the polygon selected at the start. |
+| `passes` | int | Refinement passes (1 for the Delaunay method with a size limit, otherwise the levels or the bisection sweeps done). |
+| `added` | int | Vertices added. |
+| `segment_splits`, `split_markers` | int, list of int | Boundary segments split, and their markers. |
+| `holes_inside`, `hole_markers` | int, list of int | Holes of the mesh that lie wholly inside the polygon, and their markers. |
+| `polygon_area`, `covered_area` | float | Area of the polygon, and of the part of it that the mesh covers. |
+| `clipped` | bool | Part of the polygon has no mesh under it (beyond the boundary, or in a hole). |
+| `min_angle` | float | The angle bound used (0 for bisection). |
+| `boundary_angle` | float, degrees | The sharpest corner of the domain, measured on the mesh. |
+| `method`, `select` | str | As given. |
+
+**Behavior.**
+
+- Outside the selected triangles the mesh is left as it is, also where it does
+  not meet `min_angle`. The refinement reaches a little outside the polygon
+  through the triangles that the polygon cuts and through the grading that the
+  angle bound, or the conformity of bisection, requires.
+- A hole that the polygon contains stays empty. Boundary segments are split at
+  their midpoints and each half keeps the marker of its segment, so a hole made
+  with `fd.circle` stays the polygon it was.
+- A polygon that covers no triangle (outside the domain, or inside a hole)
+  returns an unchanged copy with a `RuntimeWarning`.
+
+**Raises** `ValueError` for a polygon that is not simple (fewer than 3 distinct
+vertices, zero area, sides that cross or touch, a coordinate that is not
+finite), for a size limit that is not positive, for a size limit together with
+`levels`, for `levels` below 1, for an unknown `method` or `select`, for
+`min_angle` of 34 or more, and for `method="delaunay"` on a mesh that is not
+constrained Delaunay. `RuntimeError` when `max_points` is exceeded, and when
+`min_angle` cannot be reached at a sharp corner inside the polygon.
+
+### J.6b `refine_uniform(mesh, levels=1, *, max_points=10_000_000)`
+
+Splits every triangle into four similar ones by joining the midpoints of its
+sides, `levels` times ([manual, Section 10.2](../manual.md#102-refining-a-mesh-you-already-have)).
+
+| argument | type | default | meaning |
+|---|---|---|---|
+| `mesh` | `Mesh2D` | required | Any triangular mesh. A `QuadMesh` raises `TypeError`. |
+| `levels` | int $\ge 0$ | `1` | How many times. 0 gives a copy. Each level has four times the triangles. |
+| `max_points` | int | `10_000_000` | `RuntimeError`, before anything is built, when the result would have more vertices. |
+
+**Output.** A new `Mesh2D`, conforming, with the angles of the input and
+$h$ divided by $2^k$ after $k$ levels. Old vertices keep their numbers.
+Triangle `t` becomes the triangles `4**k*t` to `4**k*(t + 1) - 1`. The halves of
+a side, and its midpoint, have the marker of the side.
+`report["refine_uniform"]` is a dict with `levels`, `coarse_triangles` and
+`added` (vertices). `report["cell_markers"]` of a Gmsh mesh is repeated for the
+new triangles, and `report["structured"]` is dropped.
+
+### J.6c `parallelogram_defect(mesh)`
+
+Measures how smoothly a mesh varies. Returns a `ParallelogramDefect` with one
+entry per interior edge.
+
+| member | returns | meaning |
+|---|---|---|
+| `edges` | `(n, 2)` int array | The interior edges $(a, b)$. |
+| `triangles` | `(n, 2)` int array | The two triangles at each edge. |
+| `defect` | array, length `n` | $\lvert p + q - a - b \rvert$ with $p$ and $q$ the vertices opposite the edge. Zero when the two triangles form a parallelogram. |
+| `relative` | array, length `n` | The defect over the longest edge of the two triangles. |
+| `exceptional_area(tol=0.1)` | float in $[0, 1]$ | The part of the area covered by triangles with an edge whose relative defect is above `tol`. |
+
+### J.6d `find_spikes(mesh, min_angle=20.0, *, max_removed=0.05)` and `remove_spikes(mesh, min_angle=20.0, *, marker=None, max_removed=0.05)`
+
+`find_spikes` returns the indices of the thin triangles in the sharp corners of
+the domain. `remove_spikes` returns the mesh without them, whose boundary runs
+along the edges behind them ([manual, Section 10.2](../manual.md#102-refining-a-mesh-you-already-have)).
+
+| argument | type | default | meaning |
+|---|---|---|---|
+| `mesh` | `Mesh2D` | required | A `QuadMesh` raises `TypeError`. |
+| `min_angle` | float, degrees, 0 to 60 | `20.0` | Corners of the domain below it are cut (less $0.1\%$, as in `triangulate`). |
+| `marker` | int $\ge 1$ or `None` | `None` | Marker of the new edges. `None` takes the marker of the sides that are cut off, of the longer part when they differ. |
+| `max_removed` | float, 0 to 1, or `None` | `0.05` | A spike with more than this fraction of the area of `mesh` is kept. For each spike, not for their sum. `None` or 1 is no limit. |
+
+**Output of `remove_spikes`.** A new `Mesh2D`, its vertices renumbered in their
+order. `report["remove_spikes"]` is a dict:
+
+| key | type | meaning |
+|---|---|---|
+| `triangles`, `tips` | int arrays | The triangles cut off and the corners they start from, in the numbering of the input. |
+| `new_edges`, `new_markers` | `(n, 2)` int array, int array | The new boundary edges, in the numbering of the result, and their markers. |
+| `removed_area`, `total_area` | float | The area cut off, and the area of the input. |
+| `still_below` | int | Triangles below `min_angle` that stay, because they are not in a sharp corner or their spike is kept. |
+| `kept_corners` | int array | Sharp corners that cannot be cut without splitting or losing the domain, also given in a `RuntimeWarning`. |
+| `large_corners`, `large_areas` | int array, float array | Sharp corners whose spike is kept because of `max_removed`, and its area, also given in a `RuntimeWarning`. |
+| `vertex_map` | int array over the old vertices | The new index, or $-1$. |
+
+### J.6e `refine_to_size(mesh, h, *, grade=0.3, method="delaunay", min_angle=None, max_points=500_000, exempt_corners=False)`
+
+Refines until no triangle has an edge longer than $h(x, y)$
+([manual, Section 10.2](../manual.md#102-refining-a-mesh-you-already-have)).
+Nothing is coarsened.
+
+| argument | type | default | meaning |
+|---|---|---|---|
+| `mesh` | `Mesh2D` | required | A `QuadMesh` raises `TypeError`. |
+| `h` | float, callable, expression or `Function` | required | The longest edge allowed. A callable gets two arrays and returns one value for every point, or one number. An expression may contain `fd.x`, `fd.y`, numbers, Constants and Functions on meshes that cover the domain. Must be positive, `ValueError` with the place otherwise. A callable may return `np.inf`. |
+| `grade` | float $> 0$, or `None` | `0.3` | Largest slope of the size. `None` or 0 takes $h$ as it is. |
+| `method` | `"delaunay"` or `"bisect"` | `"delaunay"` | As in `refine_local`. |
+| `min_angle` | float, degrees, or `None` | `None` | Angle bound of the triangles that are created, 20 by default. The default is lowered to $0.999$ times the sharpest corner when the refinement gets stuck there. Not with `"bisect"`. |
+| `max_points` | int | `500_000` | Vertex budget, `RuntimeError` past it. |
+| `exempt_corners` | bool | `False` | As in `refine_local`. |
+
+**Output.** A new `Mesh2D`. The vertices of `mesh` keep their numbers.
+`report["refine_to_size"]` is a dict:
+
+| key | type | meaning |
+|---|---|---|
+| `passes`, `added` | int | Refinement passes, vertices added. |
+| `segment_splits`, `split_markers` | int, list | Boundary segments split, and their markers. |
+| `h_min`, `h_max` | float | Range of the size used, after the grade. |
+| `graded` | int | Triangles whose size the grade has made smaller. |
+| `too_large` | int | Triangles above their size because no point could be inserted, normally 0, also given in a `RuntimeWarning`. |
+| `min_angle`, `boundary_angle` | float | The angle bound used, and the sharpest corner of the domain. |
+| `sharp_corners` | list | With `exempt_corners`: the vertices of the corners below the bound. |
+| `method`, `grade` | str, float | As given (0 for no grade). |
+
+### J.6f `optimize(mesh, h=None, *, passes=50, tol=5e-3, boundary="slide", min_angle=30.0, grade=0.3)`
+
+Moves the vertices and flips edges to make the triangles regular
+([manual, Section 10.2](../manual.md#102-refining-a-mesh-you-already-have)).
+
+| argument | type | default | meaning |
+|---|---|---|---|
+| `mesh` | `Mesh2D` | required | A `QuadMesh` raises `TypeError`. |
+| `h` | as in `refine_to_size`, or `None` | `None` | The size to follow, positive and finite. Only its proportions matter. `None` keeps the sizes of `mesh`, averaged a little. |
+| `passes` | int $\ge 0$ | `50` | Most passes. 0 returns the mesh unchanged. |
+| `tol` | float $\ge 0$ | `5e-3` | Stop when the root mean square of the moves of a pass, relative to the size of the triangles, is below this. |
+| `boundary` | `"slide"` or `"fixed"` | `"slide"` | Whether vertices inside straight sides move along them. |
+| `min_angle` | float, degrees, 0 to 60 | `30.0` | No move lowers the smallest angle around a vertex below this. |
+| `grade` | float $> 0$, or `None` | `0.3` | Largest slope of `h`. Not used without an `h`. |
+
+**Output.** A new `Mesh2D`, constrained Delaunay, with the vertices, segments and
+markers of `mesh` in the same order and other triangles, so data per triangle such as
+`report["cell_markers"]` are dropped. `report["optimize"]` is a dict:
+
+| key | type | meaning |
+|---|---|---|
+| `passes`, `converged`, `move` | int, bool, float | Passes done, whether `tol` was reached, and the moves of the last pass (root mean square). |
+| `moved`, `sliding`, `flips` | int | Vertices that moved, boundary vertices that may slide, edges flipped. |
+| `energy_before`, `energy_after` | float | The energy, each with the sizes at that time. |
+| `angle_before`, `angle_after` | float, degrees | The smallest angle. |
+
+### J.6g `refine_graded(mesh, levels=1, *, blend=True, corners=None, power=None, degree=1, max_points=10_000_000)`
+
+The triangles of `refine_uniform`, with sizes that change smoothly inside each
+coarse triangle and become smaller towards chosen corners
+([manual, Section 10.2](../manual.md#102-refining-a-mesh-you-already-have)).
+
+| argument | type | default | meaning |
+|---|---|---|---|
+| `mesh` | `Mesh2D` | required | The coarse mesh. A `QuadMesh` raises `TypeError`. |
+| `levels` | int $\ge 0$ | `1` | Each has four times the triangles of the one before. |
+| `blend` | bool | `True` | Let the size change gradually between coarse triangles. |
+| `corners` | `None`, `"reentrant"` or `(n, 2)` array | `None` | Vertices of `mesh` to grade to, as points. `"reentrant"` takes the boundary vertices with an angle above $230^\circ$. |
+| `power` | float or array, 1 to 20 | `None` | The power for all corners or one for each. Default $1.2\,k\,\omega/\pi$ with the degree $k$ and the angle $\omega$. Required for a point inside the domain. |
+| `degree` | int $\ge 1$ | `1` | The degree $k$ of the elements, for the default power. |
+| `max_points` | int | `10_000_000` | `RuntimeError` when the result would have more vertices. |
+
+**Output.** A new `Mesh2D`, numbered as by `refine_uniform`: triangle $t$ gives
+the triangles $4^k t, \dots, 4^k(t+1) - 1$, and the vertices of `mesh` keep
+their numbers and places. `report["refine_graded"]` is a dict:
+
+| key | type | meaning |
+|---|---|---|
+| `levels`, `coarse_triangles`, `added` | int | Levels, triangles of `mesh`, vertices added. |
+| `corners`, `powers` | list | Vertex indices of the corners, and their powers. |
+| `jump_before`, `jump_after` | float | Root mean square of the logarithm of the area ratio across the coarse edges, without and with the blend. |
+| `weight_ratio` | float | Largest ratio of two weights in one coarse triangle. |
+| `angle_before`, `angle_after` | float, degrees | Smallest angle of `mesh` and of the result. |
+| `split_first` | bool | Two corners shared a coarse triangle, so the first level is without them. |
 
 ### J.7 `Domain()`
 

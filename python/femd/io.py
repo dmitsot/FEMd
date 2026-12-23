@@ -296,7 +296,12 @@ def _segment_lines(lat):
     return np.array(rows, dtype=np.int64), marks
 
 
-def write_vtk(filename, *fields, mesh=None, degree=None, cell_data=None, segments=None, binary=True):
+def _tensor_fields(fields):
+    from .tensor_forms import TensorFunction
+    return bool(fields) and all(isinstance(f[1] if isinstance(f, (tuple, list)) else f, TensorFunction) for f in fields)
+
+
+def write_vtk(filename, *fields, mesh=None, degree=None, cell_data=None, segments=None, binary=True, samples=None):
     """Write Functions on a 2D mesh (or the mesh alone) to a VTK XML unstructured grid, a .vtu file.
 
         fd.write_vtk("out.vtu", uh)                       # a scalar Function, named by its name
@@ -322,6 +327,9 @@ def write_vtk(filename, *fields, mesh=None, degree=None, cell_data=None, segment
     them (DGSpace2D, RTSpace, N1curlSpace: a VectorElementFunction is written as a 3-component
     vector) every cell keeps its own points, so the jumps are drawn as they are.  Periodic spaces are written on
     the mesh as it is, the identified sides as separate points."""
+    if _tensor_fields(fields):                           # functions of a TensorSpace: a rectilinear grid, .vtr
+        from .tensor_forms import write_vtr
+        return write_vtr(filename, *fields, samples=samples, binary=binary)
     flds = _fields(fields)
     meshes = {id(p[0].mesh): p[0].mesh for _, _, parts in flds for p in parts}
     if mesh is not None:
@@ -387,7 +395,7 @@ class VTKSeries:
 
     def write(self, t, *fields, **options):
         opts = dict(self.options, **options)
-        name = f"{self._stem}_{len(self.entries):06d}.vtu"
+        name = f"{self._stem}_{len(self.entries):06d}." + ("vtr" if _tensor_fields(fields) else "vtu")
         write_vtk(os.path.join(self._dir, name), *fields, **opts)
         self.entries.append((float(t), name))
         rows = "".join(f'<DataSet timestep="{tt!r}" group="" part="0" file="{f}"/>\n' for tt, f in self.entries)

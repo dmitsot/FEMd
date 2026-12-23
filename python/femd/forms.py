@@ -83,6 +83,19 @@ def _lift(o) -> Expr:
     raise TypeError(f"cannot use {o!r} in a form")
 
 
+def _defer_to_tensor(method):
+    def op(self, o):
+        if getattr(o, "_tensor_form_", False):               # tensor_forms.py: its reflected operator takes over
+            return NotImplemented
+        return method(self, o)
+    op.__name__, op.__doc__ = method.__name__, method.__doc__
+    return op
+
+
+for _n in ("__add__", "__radd__", "__sub__", "__rsub__", "__mul__", "__rmul__", "__truediv__", "__rtruediv__"):
+    setattr(Expr, _n, _defer_to_tensor(getattr(Expr, _n)))
+
+
 class Const(Expr):
     def __init__(self, value: float): self.value = float(value)
     def __repr__(self): return f"{self.value:g}"
@@ -217,21 +230,31 @@ class Func(Expr):
     def __repr__(self): return f"{self.name}({self.arg!r})"
 
 
-def sin(e):  return Func("sin", _lift(e))
-def cos(e):  return Func("cos", _lift(e))
-def exp(e):  return Func("exp", _lift(e))
-def log(e):  return Func("log", _lift(e))
-def tanh(e): return Func("tanh", _lift(e))
-def sqrt(e): return Func("sqrt", _lift(e))
-def sinh(e): return Func("sinh", _lift(e))
-def cosh(e): return Func("cosh", _lift(e))
-def sech(e): return Func("sech", _lift(e))
-def sign(e): return Func("sign", _lift(e))
+def sin(e):
+    return _tensor().func("sin", e) if getattr(e, "_tensor_form_", False) else Func("sin", _lift(e))
+def cos(e):
+    return _tensor().func("cos", e) if getattr(e, "_tensor_form_", False) else Func("cos", _lift(e))
+def exp(e):
+    return _tensor().func("exp", e) if getattr(e, "_tensor_form_", False) else Func("exp", _lift(e))
+def log(e):
+    return _tensor().func("log", e) if getattr(e, "_tensor_form_", False) else Func("log", _lift(e))
+def tanh(e):
+    return _tensor().func("tanh", e) if getattr(e, "_tensor_form_", False) else Func("tanh", _lift(e))
+def sqrt(e):
+    return _tensor().func("sqrt", e) if getattr(e, "_tensor_form_", False) else Func("sqrt", _lift(e))
+def sinh(e):
+    return _tensor().func("sinh", e) if getattr(e, "_tensor_form_", False) else Func("sinh", _lift(e))
+def cosh(e):
+    return _tensor().func("cosh", e) if getattr(e, "_tensor_form_", False) else Func("cosh", _lift(e))
+def sech(e):
+    return _tensor().func("sech", e) if getattr(e, "_tensor_form_", False) else Func("sech", _lift(e))
+def sign(e):
+    return _tensor().func("sign", e) if getattr(e, "_tensor_form_", False) else Func("sign", _lift(e))
 
 
 def abs_(e):
     """fd.abs (named abs_ here so that the builtin stays available in this module)."""
-    return Func("abs", _lift(e))
+    return _tensor().func("abs", e) if getattr(e, "_tensor_form_", False) else Func("abs", _lift(e))
 
 
 abs_.__doc__ = """|e|, pointwise (fd.abs).  Its derivative is sign(e), so a Newton or Jacobian of a form with
@@ -380,6 +403,8 @@ def _dfunc(f: Func) -> Expr:
 def Dx(e, i: int):
     """Partial derivative d e / d x_i (i = 0 for x, 1 for y) on a 2D mesh.  Linear, with the
     product and chain rules on coefficients, as D() is in 1D."""
+    if _tensor().is_tensor(e):
+        return _tensor().Dx(e, i)
     if i not in (0, 1):
         raise ValueError(f"Dx(e, i): i is 0 (x) or 1 (y), got {i!r}")
     if isinstance(e, ListTensor):
@@ -522,6 +547,8 @@ def grad(e):
     """The gradient.  Of a scalar on a 2D mesh: the vector (Dx(e, 0), Dx(e, 1)).  Of a vector u:
     the matrix grad(u)[i, j] = d u_i / d x_j, so dot(grad(u), b) = (b . nabla) u.  On a 1D mesh
     grad(e) is D(e)."""
+    if _tensor().is_tensor(e):
+        return _tensor().grad(e)
     if isinstance(e, ListTensor):
         if e.rank != 1:
             raise TypeError("grad() of a matrix is not supported")
@@ -565,6 +592,8 @@ rot = curl
 def dot(a, b):
     """a . b.  vector . vector: sum_i a_i b_i.  matrix . vector: (A b)_i = sum_j A_ij b_j.
     vector . matrix: sum_i a_i A_ij.  matrix . matrix: the matrix product.  scalars: a b."""
+    if _tensor().is_tensor(a) or _tensor().is_tensor(b):
+        return _tensor().dot(a, b)
     a = as_vector(a) if isinstance(a, (list, tuple)) else a
     b = as_vector(b) if isinstance(b, (list, tuple)) else b
     ra, rb = _rank(a), _rank(b)
@@ -586,6 +615,8 @@ def dot(a, b):
 def inner(a, b):
     """The full contraction: a b for scalars, sum_i a_i b_i for vectors, sum_ij A_ij B_ij (A : B)
     for matrices."""
+    if _tensor().is_tensor(a) or _tensor().is_tensor(b):
+        return _tensor().dot(a, b)
     ra, rb = _rank(a), _rank(b)
     if ra != rb:
         raise TypeError(f"inner(a, b): ranks {ra} and {rb} differ")
@@ -778,8 +809,19 @@ def _vector_argument(kind, V):
     return ListTensor([Argument(kind, f, field=i, product=V) for i, f in enumerate(V.fields)])
 
 
+def _tensor():
+    from . import tensor_forms
+    return tensor_forms
+
+
+def _is_tensor_space(V):
+    return type(V).__name__ == "TensorSpace" and hasattr(V, "variable_operator")
+
+
 def TestFunction(V):
     """The test function of V: a scalar Argument, or a vector (ListTensor) on a VectorFunctionSpace."""
+    if _is_tensor_space(V):
+        return V.TestFunction()
     if _is_vector_element(V):
         return _element_vector("test", V)
     return _vector_argument("test", V) if _is_system_2d(V) else Argument("test", V)
@@ -787,6 +829,8 @@ def TestFunction(V):
 
 def TrialFunction(V):
     """The trial function of V: a scalar Argument, or a vector (ListTensor) on a VectorFunctionSpace."""
+    if _is_tensor_space(V):
+        return V.TrialFunction()
     if _is_vector_element(V):
         return _element_vector("trial", V)
     return _vector_argument("trial", V) if _is_system_2d(V) else Argument("trial", V)
@@ -821,6 +865,10 @@ class Function(Argument):
     def __new__(cls, V=None, name=None, vector=None, _infer=True):
         # a system (ProductSpace in 1D or 2D, VectorFunctionSpace) or a vector element: the known
         # field is a ProductFunction / VectorFunction / VectorElementFunction
+        if cls is Function and _is_tensor_space(V):
+            if name is None and _infer:
+                name = _infer_name(depth=2)
+            return _tensor().TensorFunction(V, name, vector)
         if cls is Function and (hasattr(V, "fields") or _is_vector_element(V)):
             if isinstance(name, (np.ndarray, list, tuple, ListTensor, Expr)) and vector is None:
                 name, vector = None, name
@@ -3092,4 +3140,6 @@ class Form:
 def form(fe, space=None) -> Form:
     """Compile expr*dx (+ expr*ds ...) into a Form.  `space` is needed only when the
     expression contains no test, trial or Function (a pure integral of data)."""
+    if _tensor().is_tensor(fe):
+        return _tensor().form(fe, space)
     return Form(fe, space)

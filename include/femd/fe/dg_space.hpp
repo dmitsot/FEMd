@@ -140,6 +140,8 @@ public:
             vinv_ = detail::small_inverse(V, nl);             // coefficients from values at the Gauss points
         }
         apply_boundary_conditions(periodic ? BCSpec::make_periodic() : BCSpec::free());
+        // one reference element: on a mesh that is uniform to rounding the cells share their tables
+        if (this->mesh().is_uniform_to_rounding()) build_table_classes([](int, std::vector<double> &) {});
 
         // facet coupling: the dofs of neighbouring elements, and across the seam when periodic
         const int ne = nelem(), n = raw_dim();
@@ -183,7 +185,7 @@ public:
     void raw_eval_ref(int e, double xi, int nder, double *out) const override
     {
         const int p = degree(), nl = p + 1;
-        const double s = 2.0 / mesh().h(e);                  // d xi / dx
+        const double s = 2.0 / mesh().cell_size(e);          // d xi / dx; one size on a mesh uniform to rounding
         thread_local std::vector<double> tab_;            // raw_eval runs in parallel (cache build)
         tab_.assign(static_cast<std::size_t>(nder + 1) * nl, 0.0);
         detail::legendre_table(p, nder, xi, tab_.data());

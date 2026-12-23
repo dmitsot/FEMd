@@ -399,6 +399,29 @@ def _check_refresh(refresh):
     return refresh
 
 
+class _BandedStage:
+    """The simplified-Newton matrix  I (x) M - dt A (x) J  of a 1D problem, solved through
+    A = T diag(lam) T^{-1} (Butcher's transformation): one banded system M - dt lam_k J of size n per
+    real eigenvalue and one complex one per conjugate pair, each with the bandwidth of M, instead of
+    one real banded system of size s n and about s times the bandwidth.  Banded LU with partial
+    pivoting, the periodic corners folded into the band, the systems in parallel
+    (timestep/banded_stage_solver.hpp).  The stages are stacked [r_1; ...; r_s] in M's numbering."""
+
+    def __init__(self, M, J, A, dt):
+        from . import _femd as _C
+        self.s, self.n = A.shape[0], M.shape[0]
+        self._core = _C.BandedStageSolver(M._K, None if J is None else J._K,
+                                          np.ascontiguousarray(A, dtype=np.float64).ravel(), int(self.s), float(dt))
+        self.kinds = list(self._core.kinds)
+
+    def solve(self, r):
+        return self._core.solve(np.ascontiguousarray(r, dtype=np.float64).reshape(-1))
+
+    def refactor(self, M, J, dt):
+        """New M, J and dt in the same storage.  False, with nothing changed, when they do not fit."""
+        return bool(self._core.refactor(M._K, None if J is None else J._K, float(dt)))
+
+
 class IRK(_Relaxed):
     """An implicit Runge-Kutta stepper for  M u' = f(t, u).
 
@@ -432,6 +455,12 @@ class IRK(_Relaxed):
       at the next step when it slows down (refresh="auto": the step took more than maxiter/2
       iterations, or more than 1.5 times those of the last new factorization; refresh=k: more
       than k).  irk.factorizations counts the factorizations.
+      With "simplified" and "frozen" every stage has the same Jacobian, and the stage matrix is
+      split by the eigenvalues of A into s banded systems of size n with the bandwidth of M
+      (complex for a conjugate pair, one per pair), factored by a banded LU with partial pivoting
+      and solved in parallel: irk.stage_kinds lists them.  A backend= other than "Auto", or an A
+      that is not diagonalizable, keeps the one banded matrix of size s n (irk.stage_kinds None),
+      which "exact" always uses.
     line_search: halve the Newton step until the stage residual decreases (Armijo).
     tol, xtol: Newton stops when ||F|| <= tol, or when the error left in the stages is estimated
       below xtol ||K|| from the contraction rate of the steps, which catches the round-off floor
@@ -459,10 +488,10 @@ class IRK(_Relaxed):
       default, relax_reference) whatever the Newton tolerance left in the stages.  Not with boundary
       data.  irk.gamma and irk.relax_info report the last step, irk.relax_reference_value the reference.
 
-    The stage equations  M K_i = F(t_n + c_i dt, u^n + dt sum_j a_ij K_j)  are solved together,
-    their Jacobian  delta_ij M - dt a_ij F'(U_i)  assembled by fd.block into one banded matrix on
-    ProductSpace(V, ..., V), so every Newton iteration is one direct O(n s^2 p) solve.  The
-    stages of the last step start the next Newton iteration.  With time-dependent boundary data,
+    The stage equations  M K_i = F(t_n + c_i dt, u^n + dt sum_j a_ij K_j)  are solved together.
+    With newton="exact" their Jacobian  delta_ij M - dt a_ij F'(U_i)  is assembled by fd.block into
+    one banded matrix on ProductSpace(V, ..., V), so every Newton iteration is one direct
+    O(n s^2 p) solve.  The stages of the last step start the next Newton iteration.  With time-dependent boundary data,
     stiff problems show the usual order reduction of Runge-Kutta methods towards the stage order.
     """
 
@@ -498,6 +527,7 @@ class IRK(_Relaxed):
             self.method = f"{method}, {self.b.size} stages"
         self.newton, self.refresh = _check_newton(newton), _check_refresh(refresh)
         self._frozen, self.factorizations, self._fresh_iters = None, 0, None
+        self._stage, self.stage_kinds = None, None          # the decoupled banded systems of the last factorization
         self.M, self.V, self.dt = M, M.space, float(dt)
         self.s, self.n = self.b.size, self.V.dim
         from .linalg import _space_data
@@ -683,8 +713,16 @@ class IRK(_Relaxed):
         else:
             def factor():                                   # the stage Jacobian at (t_n, u^n), factored
                 self.factorizations += 1
+                S = self._decoupled(cn)
+                if S is not None:
+                    return (self.dt, S)
                 return (self.dt, _quiet(self.jacobian([cn] * self.s, [self.t] * self.s).solver(self.backend)))
-            on = lambda Ks, r: to_stacked(np.asarray(self._frozen[1].solve(to_P(r)), dtype=np.float64))  # noqa: E731
+
+            def on(Ks, r):
+                S = self._frozen[1]
+                if isinstance(S, _BandedStage):             # stacked in, stacked out
+                    return S.solve(r)
+                return to_stacked(np.asarray(S.solve(to_P(r)), dtype=np.float64))
             fresh = self.newton == "simplified" or self._frozen is None or self._frozen[0] != self.dt
             if fresh:
                 self._frozen = factor()
@@ -709,6 +747,30 @@ class IRK(_Relaxed):
         if self.time is not None:
             self.time.assign(self.t)
         return info
+
+    def _decoupled(self, cn):
+        """The stage matrix at (t_n, c^n) as s banded systems of size n through the eigenvalues of A
+        (_BandedStage), or None when it has to be the one banded matrix of size s n: a backend chosen
+        by name, a Jacobian that is not a banded Matrix of M's space, or an A that is not diagonalizable."""
+        from . import Matrix
+        self.stage_kinds = None
+        b = getattr(self.backend, "name", self.backend)
+        if not (b is None or str(b).lower() == "auto") or self._stage is False:
+            return None
+        J = self._FJ(self.t, cn)
+        if J is not None and not (isinstance(J, Matrix) and J.shape == self.M.shape):
+            return None
+        S = self._stage
+        if S is None or not S.refactor(self.M, J, self.dt):
+            try:
+                S = _BandedStage(self.M, J, self.A, self.dt)
+            except (ValueError, RuntimeError) as e:
+                if "singular" in str(e) and "diagonalizable" not in str(e):
+                    raise RuntimeError(f"IRK: {e}") from None
+                self._stage = False                         # A is not diagonalizable: the block matrix from now on
+                return None
+        self._stage, self.stage_kinds = S, list(S.kinds)
+        return S
 
     def _stale(self, iterations, fresh):
         """newton="frozen": whether the next step should start with a new factorization, after a step
@@ -1484,6 +1546,13 @@ class ERK(_Relaxed):
     An explicit method is stable only for dt below a limit set by the fastest mode of M^{-1} f
     (a CFL condition for hyperbolic problems, dt ~ h^2 for diffusion).  For stiff problems use
     IRK (Radau IIA), and SSPRK when a limiter or a strong-stability property is needed."""
+
+    def __new__(cls, M=None, *args, **kwargs):
+        first = M[0] if isinstance(M, (list, tuple)) and M else M
+        if type(first).__name__ in ("TensorForm", "KroneckerOperator", "KroneckerSolver", "VariableOperator", "VariableSolver"):
+            from .tensor_forms import TensorERK              # tensor-product spaces
+            return TensorERK(M, *args, **kwargs)
+        return super().__new__(cls)
 
     def __init__(self, M, rhs, dt, method="rk4", *, unknown=None, time=None, t0=0.0, backend="Auto",
                  solver_options=None, relax=None, relax_solver="auto", relax_tol=1e-14, relax_maxiter=20,

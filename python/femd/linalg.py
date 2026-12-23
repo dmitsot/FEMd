@@ -36,14 +36,35 @@ class LinearSolver:
         return bool(self._impl.pivoted)
     @property
     def size(self): return self._impl.size
+    @property
+    def refine(self) -> int:
+        """Steps of iterative refinement per solve of the sine and cosine backends.  Chosen at
+        construction from the backward error of a test solve (0 when it is at rounding level, else
+        1 or 2), and writable: 0 is the plain transform solve, exact for the Toeplitz idealization
+        of the matrix.  Always 0 for the other backends."""
+        return int(self._impl.refine)
+    @refine.setter
+    def refine(self, steps): self._impl.refine = int(steps)
+    def trig_info(self):
+        """What the sine or cosine backend measured, as a dict: kind, bandwidth, corners (sizes of
+        the two end blocks), toeplitz_defect, backward_error, refine, stencil, eigenvalues.
+        None for the other backends."""
+        return self._impl.trig_info()
 
     def solve(self, b, into=None, lift=None):
         bc = np.asarray(b.vector if isinstance(b, (Function, ProductFunction)) else b)
         if np.iscomplexobj(bc):
             if into is not None or lift is not None:
                 raise TypeError("solve(): a complex right-hand side gives a complex array; into= and lift= need a real one")
+            if bc.ndim == 2:          # several right-hand sides: the real and the imaginary columns together
+                X = self._solve_columns(np.concatenate([bc.real, bc.imag], axis=1))
+                return X[:, :bc.shape[1]] + 1j * X[:, bc.shape[1]:]
             bc = bc.reshape(-1)       # the factorization is real: solve the two parts
             return (self._impl.solve(np.ascontiguousarray(bc.real)) + 1j * self._impl.solve(np.ascontiguousarray(bc.imag)))
+        if bc.ndim == 2:              # the columns of an (n, k) array: k right-hand sides, an (n, k) array back
+            if into is not None or lift is not None:
+                raise TypeError("solve(): several right-hand sides give an array; into= and lift= need one right-hand side")
+            return self._solve_columns(bc)
         bv = np.ascontiguousarray(np.asarray(bc, dtype=np.float64).reshape(-1))
         x = self._impl.solve(bv)
         if self._check:
@@ -58,6 +79,18 @@ class LinearSolver:
         if isinstance(self.space, ProductSpace):
             return ProductFunction(self.space, "solution", x)
         return x
+
+    def _solve_columns(self, B):
+        """X with A X = B for an (n, k) array B, in C++ and in parallel over the columns."""
+        B = np.ascontiguousarray(B, dtype=np.float64)
+        if B.shape[0] != self.size:
+            raise ValueError(f"solve(): the right-hand sides need {self.size} rows, got an array of shape {B.shape}")
+        if B.shape[1] == 0:
+            return np.zeros_like(B)
+        X = np.asarray(self._impl.solve_many(B))
+        if self._check:
+            _check_solution(X.ravel(), B.ravel(), self._norm, "solve()")
+        return X
 
     def _with_lift(self, x, into, lift):
         """u = prolongate(x) + lift, a Function of the space's unconstrained companion."""
@@ -200,14 +233,25 @@ class Matrix:
         (.pivoted is then True).  With periodic corners SymCyclic or Cyclic is checked on one solve
         (backward error 1e-11) and falls back to the folded periodic LU with pivoting.  An explicit
         SymBand or SymCyclic raises on such a matrix instead of returning NaN.
-        Circulant is the FFT solver: periodic space, uniform grid, constant coefficients, FFTW linked."""
+        Circulant is the FFT solver: periodic space, uniform grid, constant coefficients, FFTW linked.
+        Sine ('dst') and Cosine ('dct') are the transform solvers for a non-periodic space (EXPERIMENTAL):
+        a symmetric matrix that is Toeplitz away from its ends (uniform grid, constant coefficients,
+        splines or P1 elements), inverted by DST-I or DCT-II and a small correction for the ends.
+        Sine suits Dirichlet ends and any matrix with a stiffness part, Cosine free ends with a mass part.
+        'fft' picks the transform solver from the space (EXPERIMENTAL): Circulant when it is periodic,
+        Sine when an end has a Dirichlet condition, otherwise Cosine, and Sine again when Cosine
+        cannot invert the stencil (a pure stiffness matrix).  S.backend tells which one was taken."""
+        if isinstance(backend, str) and not self.periodic and backend.strip().lower() == "fft":
+            return self._trig_solver()
         if isinstance(backend, str):
-            names = {n.lower(): getattr(Solver, n) for n in ("Auto", "Dense", "Band", "SymBand", "Cyclic", "SymCyclic", "Circulant", "Diagonal")}
-            names.update({"fft": Solver.Circulant, "banded": Solver.Band, "symmetric": Solver.SymBand, "diag": Solver.Diagonal})
+            names = {n.lower(): getattr(Solver, n) for n in ("Auto", "Dense", "Band", "SymBand", "Cyclic", "SymCyclic", "Circulant", "Diagonal", "Sine", "Cosine")}
+            names.update({"fft": Solver.Circulant, "banded": Solver.Band, "symmetric": Solver.SymBand, "diag": Solver.Diagonal,
+                          "dst": Solver.Sine, "dct": Solver.Cosine})
             key = backend.strip().lower().replace("_", "").replace("-", "")
             if key not in names:
                 raise ValueError(f"unknown solver backend {backend!r}; choose one of "
-                                 "Auto, Dense, Band, SymBand, Cyclic, SymCyclic, Circulant, Diagonal (or 'fft')")
+                                 "Auto, Dense, Band, SymBand, Cyclic, SymCyclic, Circulant, Diagonal, Sine, Cosine "
+                                 "(or 'fft', 'dst', 'dct')")
             backend = names[key]
         try:
             impl = _C.LinearSolver(self._K, self.periodic, backend)
@@ -216,6 +260,19 @@ class Matrix:
                 raise ValueError(self._why_not_circulant()) from None
             raise
         return LinearSolver(impl, self.space, float(self._K.norm1()))
+
+    def _trig_solver(self) -> "LinearSolver":
+        """solver('fft') for a non-periodic matrix: the sine or the cosine transform solver, whichever
+        matches the end conditions of the space."""
+        bc = getattr(self.space, "bc", None)
+        fixed = bc is None or any(end.name in ("dirichlet", "clamped", "odd") for end in (bc.left, bc.right))
+        if not fixed:
+            try:
+                return self.solver(Solver.Cosine)
+            except ValueError as e:
+                if "vanishes at zero frequency" not in str(e):
+                    raise
+        return self.solver(Solver.Sine)
 
     def _why_not_circulant(self) -> str:
         """The FFT backend refused this matrix, which it does by measurement.  Name the cause."""
@@ -708,6 +765,13 @@ def _space_data(V, left, right, dirichlet):
 
 
 def solve(a, L, left=None, right=None, backend=Solver.Auto, dirichlet=None):
+    if type(a).__name__ == "TensorForm":                 # tensor-product spaces: tensor_forms.py
+        from .tensor_forms import tensor_solve
+        return tensor_solve(a, L, dirichlet=dirichlet)
+    return _solve(a, L, left, right, backend, dirichlet)
+
+
+def _solve(a, L, left=None, right=None, backend=Solver.Auto, dirichlet=None):
     """Solve a(u, v) = L(v) for all v in V, with data on the conditions built into V.
 
         V = fd.SplineSpace(grid, 3, bc=("dirichlet", "free"))

@@ -341,6 +341,8 @@ next `stem_000000.vtu` beside the `.pvd` with `write_vtk` (options merged with t
 constructor), adds it at time `t`, rewrites the `.pvd` and returns the file's path. `len(series)` is
 the number of files, `series.entries` the `(t, file)` pairs.
 
+Functions of a `TensorSpace` are written as a rectilinear grid, a `.vtr` file, by the same two calls ([M.6](tensor.md#m-tensor-product-spaces)).
+
 **`read_gmsh(filename, *, marker=0, tol=1e-9)`** reads a Gmsh `.msh` file, ASCII format 4.1 or 2.2.
 
 | argument | type | default | meaning |

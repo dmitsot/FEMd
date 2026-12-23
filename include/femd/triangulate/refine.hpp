@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <iomanip>
@@ -81,6 +82,51 @@ struct RefineOptions {
      * repaired and what it costs.
      */
     bool interior_vertex = false;
+    /**
+     * Where the size limits hold.  Empty, the default, means everywhere.
+     * Otherwise max_area and max_edge are tested only on the triangles for
+     * which it returns true.  It is called with the mesh as it is at that
+     * moment and a live triangle, and must not change the mesh.
+     */
+    std::function<bool(const Mesh2D &, int)> size_where;
+    /**
+     * Refine a mesh that is taken as it is (this is what refine_local sets).
+     *
+     * Without it every triangle and every segment of the mesh must meet the
+     * rules, so a mesh that this refinement did not make is refined wherever
+     * it breaks them, however far that is from the place that was asked for.
+     * With it, what was in the mesh at the start is left alone outside
+     * size_where: an old triangle fails the angle test only where size_where
+     * holds, and a segment that was already encroached is split only when a
+     * new vertex lands next to it.  Everything the call creates is held to
+     * the rules as usual, which keeps the new part well shaped and graded.
+     */
+    bool local = false;
+    /**
+     * Vertices at which two segments meet at a small angle (below 60 degrees).
+     *
+     * Splitting the two sides of such a corner at their midpoints can go on for
+     * ever: when the sides differ in length, each new midpoint lies in the
+     * diametral circle of the other side.  A side that ends at one of these
+     * vertices is split at a distance from it that is a power of two instead
+     * (Ruppert's concentric shells).  The pieces next to the corner then have
+     * the same length on both sides and no longer encroach each other.
+     * Empty, the default: midpoints everywhere.
+     */
+    std::vector<int> corners;
+    /**
+     * Vertices at which the angle test does not apply: a triangle whose
+     * smallest angle is at one of them is not refined for its shape.  For
+     * corners of the domain that are sharper than min_angle, where no triangle
+     * can meet it.  interior_vertex does not apply to the triangles there
+     * either.  They should be in `corners` too.  Empty by default.
+     */
+    std::vector<int> exempt;
+};
+
+/// @brief Refinement got stuck splitting ever shorter boundary segments (RefineOptions::min_feature).
+struct FeatureFloorError : std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
 
 namespace detail {
@@ -111,9 +157,10 @@ inline std::string budget_message(const Mesh2D &M, const RefineOptions &opt)
     for (int t = 0; t < M.tri_capacity(); ++t)
     {
         if (!M.alive(t)) continue;
-        if (opt.max_area > 0.0 && M.area(t) > opt.max_area) ++bad_area;
-        if (e2 > 0.0 && M.longest_edge2(t) > e2) ++bad_edge;
-        if (opt.min_angle > 0.0 && M.min_angle(t) < opt.min_angle) ++bad_angle;
+        const bool here = !opt.size_where || opt.size_where(M, t);
+        if (here && opt.max_area > 0.0 && M.area(t) > opt.max_area) ++bad_area;
+        if (here && e2 > 0.0 && M.longest_edge2(t) > e2) ++bad_edge;
+        if ((here || !opt.local) && opt.min_angle > 0.0 && M.min_angle(t) < opt.min_angle) ++bad_angle;
     }
     std::string m = "refine: stopped at the budget of " + std::to_string(opt.max_points) + " points with "
                   + std::to_string(M.ntriangles()) + " triangles. Still failing: "
@@ -327,6 +374,9 @@ inline bool encroaches(const Point &a, const Point &b, const Point &p)
  *
  * M must already be trimmed to the region, with its boundary recorded as
  * segments.  The mesh stays a constrained Delaunay triangulation throughout.
+ *
+ * `new_vertices` is read only with RefineOptions::local: vertices the caller
+ * has put into the mesh just before the call, whose triangles count as new.
  */
 /// @brief What refine() did, beyond the vertex count.
 struct RefineCounts {
@@ -337,7 +387,8 @@ struct RefineCounts {
     int unfixed  = 0;    ///< triangles left with every vertex on the boundary
 };
 
-inline int refine(Mesh2D &M, const RefineOptions &opt, RefineCounts *counts = nullptr)
+inline int refine(Mesh2D &M, const RefineOptions &opt, RefineCounts *counts = nullptr,
+                  const std::vector<int> *new_vertices = nullptr)
 {
     // Ruppert's guarantee holds up to about 20.7 degrees and in practice the
     // algorithm still terminates to roughly 33; beyond that it is known not to.
@@ -356,10 +407,24 @@ inline int refine(Mesh2D &M, const RefineOptions &opt, RefineCounts *counts = nu
     RefineCounts cnt;
     int inserted = 0;
 
+    // Local mode, see RefineOptions::local.  `fresh` marks the triangle slots
+    // filled during this call.  Every triangle that an insertion or a split
+    // creates has the new vertex as a corner, so the fans of the new vertices
+    // are exactly the new triangles, and a slot once marked can only be filled
+    // again by another new triangle (old ones never change slot in here).
+    // `tolerated` marks the segments that were already encroached at the start.
+    std::vector<char> fresh, tolerated;
+    auto is_fresh = [&](int t) { return t < static_cast<int>(fresh.size()) && fresh[t] != 0; };
+
     auto push_fan = [&](int v) {
         M.one_ring(v, fan);
         for (int t : fan)
         {
+            if (opt.local)
+            {
+                if (t >= static_cast<int>(fresh.size())) fresh.resize(M.tri_capacity(), 0);
+                fresh[t] = 1;
+            }
             triq.push_back(t);
             for (int i = 0; i < 3; ++i)
             {
@@ -392,12 +457,27 @@ inline int refine(Mesh2D &M, const RefineOptions &opt, RefineCounts *counts = nu
         return false;
     };
 
+    std::vector<char> corner;
+    for (int v : opt.corners)
+        if (v >= 0 && v < M.npoints()) { corner.resize(M.npoints(), 0); corner[v] = 1; }
+    auto is_corner = [&](int v) { return v < static_cast<int>(corner.size()) && corner[v] != 0; };
+
+    /// split at the midpoint, or on a shell around the one end that is a sharp corner
+    auto split_in_two = [&](int s) {
+        const int a = M.segments()[s][0], b = M.segments()[s][1];
+        if (is_corner(a) == is_corner(b)) return M.split_segment_midpoint(s);
+        const Point p = M.point(is_corner(a) ? a : b), q = M.point(is_corner(a) ? b : a);
+        const double len = std::sqrt(sqdist(p, q));
+        const double w = std::exp2(std::round(std::log2(0.5 * len))) / len;      // between 0.35 and 0.71
+        return M.split_segment_at(s, Point{p.x + w * (q.x - p.x), p.y + w * (q.y - p.y)});
+    };
+
     auto split_segment_at_midpoint = [&](int s) {
         if (opt.min_feature > 0.0)
         {
             const Point &a = M.point(M.segments()[s][0]), &b = M.point(M.segments()[s][1]);
             if (sqdist(a, b) < opt.min_feature * opt.min_feature)
-                throw std::runtime_error(
+                throw FeatureFloorError(
                     "refine: refinement wants to split a boundary segment that is already "
                     + detail::num(std::sqrt(sqdist(a, b))) + " long, below the feature floor of "
                     + detail::num(opt.min_feature) + ", near (" + detail::num(a.x) + ", " + detail::num(a.y)
@@ -407,8 +487,9 @@ inline int refine(Mesh2D &M, const RefineOptions &opt, RefineCounts *counts = nu
                     "the corner allows. Lower min_angle, or round off that corner.");
         }
         int before = M.nsegments();
-        int v = M.split_segment_midpoint(s);
+        int v = split_in_two(s);
         if (v < 0) return false;
+        if (s < static_cast<int>(tolerated.size())) tolerated[s] = 0;   // its halves are new segments
         segq.push_back(s);
         for (int k = before; k < M.nsegments(); ++k) segq.push_back(k);
         note_new_vertex(v);
@@ -424,23 +505,68 @@ inline int refine(Mesh2D &M, const RefineOptions &opt, RefineCounts *counts = nu
         }
     };
 
+    // A triangle with its smallest angle at an exempt corner: that angle is the corner's, not ours.
+    // Its vertex is opposite the shortest edge.
+    std::vector<char> exempt;
+    for (int v : opt.exempt)
+        if (v >= 0 && v < M.npoints()) { exempt.resize(M.npoints(), 0); exempt[v] = 1; }
+    auto is_exempt = [&](int t) {
+        if (exempt.empty()) return false;
+        int i = 0; double best = std::numeric_limits<double>::max();
+        for (int k = 0; k < 3; ++k)
+        {
+            const double l = sqdist(M.point(M.triangle(t)[(k + 1) % 3]), M.point(M.triangle(t)[(k + 2) % 3]));
+            if (l < best) { best = l; i = k; }
+        }
+        const int v = M.triangle(t)[i];
+        return v < static_cast<int>(exempt.size()) && exempt[v] != 0;
+    };
+    auto touches_exempt = [&](int t) {
+        if (exempt.empty()) return false;
+        for (int v : M.triangle(t)) if (v < static_cast<int>(exempt.size()) && exempt[v] != 0) return true;
+        return false;
+    };
+
     // The interior-vertex criterion is kept separate from is_bad(): it is fixed
     // by a different operation, and mixing the two would send a corner triangle
     // down the circumcentre path, which cannot fix it -- the circumcentre of a
     // triangle at a sharp corner encroaches the segments there, splitting them
     // makes more boundary vertices, and the triangle stays all-boundary forever.
-    auto needs_interior = [&](int t) { return opt.interior_vertex && !M.has_interior_vertex(t); };
+    auto needs_interior = [&](int t) { return opt.interior_vertex && !M.has_interior_vertex(t) && !touches_exempt(t); };
+
+    auto size_applies = [&](int t) { return !opt.size_where || opt.size_where(M, t); };
 
     auto is_bad = [&](int t) {
-        if (opt.max_area > 0.0 && M.area(t) > opt.max_area) return true;
-        if (max_edge2 > 0.0 && M.longest_edge2(t) > max_edge2) return true;
-        if (opt.min_angle > 0.0 && M.min_angle(t) < opt.min_angle) return true;
+        const bool big = (opt.max_area > 0.0 && M.area(t) > opt.max_area)
+                      || (max_edge2 > 0.0 && M.longest_edge2(t) > max_edge2);
+        if (big && size_applies(t)) return true;
+        if (opt.min_angle > 0.0 && M.min_angle(t) < opt.min_angle)
+            return (!opt.local || is_fresh(t) || size_applies(t)) && !is_exempt(t);
         return false;
     };
 
     // seed the work lists
-    for (int s = 0; s < M.nsegments(); ++s) segq.push_back(s);
+    if (opt.local)
+    {
+        tolerated.assign(M.nsegments(), 0);
+        for (int s = 0; s < M.nsegments(); ++s) tolerated[s] = segment_encroached(s) ? 1 : 0;
+    }
+    for (int s = 0; s < M.nsegments(); ++s)
+        if (!(opt.local && tolerated[s])) segq.push_back(s);
     for (int t = 0; t < M.tri_capacity(); ++t) if (M.alive(t)) triq.push_back(t);
+    if (opt.local && new_vertices)
+        for (int v : *new_vertices)
+        {
+            if (v < 0 || v >= M.npoints()) continue;
+            // a segment that one of these vertices encroaches is not an old fault
+            for (int s : grid.candidates(M, M.point(v)))
+            {
+                int a = M.segments()[s][0], b = M.segments()[s][1];
+                if (a != v && b != v && detail::encroaches(M.point(a), M.point(b), M.point(v)))
+                { tolerated[s] = 0; segq.push_back(s); }
+            }
+            push_fan(v);
+        }
 
     for (int outer = 0; outer < 64; ++outer)
     {
@@ -520,7 +646,11 @@ inline int refine(Mesh2D &M, const RefineOptions &opt, RefineCounts *counts = nu
 
         // A full sweep confirms the work lists did not miss anything.
         bool any = false;
-        for (int s = 0; s < M.nsegments(); ++s) if (segment_encroached(s)) { segq.push_back(s); any = true; }
+        for (int s = 0; s < M.nsegments(); ++s)
+        {
+            if (s < static_cast<int>(tolerated.size()) && tolerated[s]) continue;
+            if (segment_encroached(s)) { segq.push_back(s); any = true; }
+        }
         for (int t = 0; t < M.tri_capacity(); ++t)
             if (M.alive(t) && (is_bad(t) || needs_interior(t))) { triq.push_back(t); any = true; }
         if (!any) break;

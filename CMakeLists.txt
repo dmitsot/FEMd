@@ -14,6 +14,17 @@ target_include_directories(femd INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 option(FEMD_BUILD_PYTHON "Build the nanobind extension" ON)
 option(FEMD_WITH_FFTW "Link FFTW for the circulant (FFT) solver backend, if found" ON)
 option(FEMD_OPENMP "Build the Python extension with OpenMP (macOS: brew install libomp)" OFF)
+# GCC fuses a*b + c into one rounding wherever the target has FMA instructions (aarch64, x86-64 with
+# -march=native): its default for C++ is -ffp-contract=fast, whatever -std is.  The scopes marked
+# FEMD_NO_FP_CONTRACT are protected on GCC as well (FEMD_PRODUCT, util/omp.hpp).  With this option
+# GCC gets -ffp-contract=off for everything, and the code that is not marked then rounds as on plain
+# x86-64 too.  Off by default: the dense kernels of the sparse factorizations gain from the fused
+# operations (the Cholesky factorization was 2.3 to 2.8 times slower without them on arm64).
+option(FEMD_STRICT_FP "GCC: no fused multiply-adds (-ffp-contract=off), for the same rounding on every machine" OFF)
+if(FEMD_STRICT_FP AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(femd INTERFACE -ffp-contract=off)
+  message(STATUS "FEMd: -ffp-contract=off (FEMD_STRICT_FP)")
+endif()
 
 # ---- optional FFTW (Homebrew, MacPorts, system) --------------------------------
 set(FEMD_FFTW_FOUND OFF)

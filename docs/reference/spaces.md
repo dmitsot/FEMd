@@ -211,6 +211,7 @@ The vertices of a 1D grid. A space builds one from its `grid` argument, and
 | `nelem` | attribute | int | Number of elements. |
 | `a`, `b` | attribute | float | The ends. |
 | `is_uniform` | attribute | bool | Whether all elements have the same width, detected from the vertices. |
+| `is_uniform_to_rounding` | attribute | bool | Whether every vertex is $a + i\,(b - a)/n$ up to the rounding of the coordinates. The spaces then tabulate one cell of each kind and repeat it ([manual, Section 3.4](../manual.md#34-non-uniform-grids)). |
 | `vertices()` | none | array, length `nelem+1` | The vertices. |
 | `h(e)` | `e` int, element index. | float | The width of element `e`. |
 | `element_of(x)` | `x` float, a point in $[a, b]$. | int | The element containing `x`. `x = b` gives the last element. A point outside $[a, b]$ by more than $10^{-12}(b-a)$ raises. |
@@ -241,6 +242,8 @@ Accepted by `SplineSpace` and `LagrangeSpace`.
 | `"dirichlet"` | $u = 0$ at both ends. |
 | `"neumann"` | $u' = 0$ at both ends. |
 | `"clamped"` | $u = u' = 0$ at both ends. |
+| `"even"` or `"symmetric"` | `SplineSpace` only. $u^{(m)} = 0$ for every odd $m$ below the degree: reflection at a wall. |
+| `"odd"` or `"antisymmetric"` | `SplineSpace` only. $u^{(m)} = 0$ for every even $m$ below the degree, the value included. |
 | `"periodic"` | The two ends identified. |
 | a `BoundaryCondition` | That condition at both ends. |
 | `(left, right)` | One condition per end, each a name, a `BoundaryCondition` or `None`. |

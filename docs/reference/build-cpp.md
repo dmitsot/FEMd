@@ -13,6 +13,14 @@
 | `get_num_threads()` | none | int | Threads the OpenMP loops will use, 1 without OpenMP. |
 | `omp_threshold()` | none | int | Loops go parallel above this size (elements times quadrature points, points, or rows). |
 
+Build options, given to `pip install .` as `-C cmake.define.NAME=VALUE` ([manual, Section 1](../manual.md#1-installation)).
+
+| option | default | meaning |
+|---|---|---|
+| `FEMD_OPENMP` | `OFF` | Build with OpenMP. |
+| `FEMD_STRICT_FP` | `OFF` | GCC only: no fused multiply-adds anywhere (`-ffp-contract=off`), for the same rounding on every machine. Slower sparse factorizations. |
+| `CMAKE_CXX_FLAGS="-DFEMD_OMP_THRESHOLD=n"` | 4096 | The size above which a loop goes parallel. |
+
 ---
 
 ## K. C++ core
@@ -60,3 +68,19 @@ callers brace-initialize it positionally, so inserting one in the middle
 silently changes what every existing call means. The solvers in `linalg/`, `fft/` and
 `iterative/` were inherited from Poseidon and are owned here. `femd.hpp` is
 the umbrella header.
+`fft/trig.hpp` holds the real transforms (DST and DCT of types I to IV, and the
+real FFT), with FFTW or through the complex FFT of `util/fft.hpp`, and
+`solve/trig_solver.hpp` the `Sine` and `Cosine` backends of `LinearSolver`.
+`tensor/tensor_space.hpp` holds `TensorSpace`, `KroneckerOperator` and
+`KroneckerSolver`, and `tensor/line_solvers.hpp` the transform, dense and banded
+lines of the direct solver. `timestep/banded_stage_solver.hpp` holds the banded
+stage systems of the 1D implicit Runge-Kutta steps. `triangulate/local_refine.hpp`
+also holds `refine_local` with `LocalRefineOptions` and `LocalRefineReport`,
+which runs `refine` with the fields `size_where` and `local` of `RefineOptions`.
+`triangulate/refine_to_size.hpp` holds `refine_to_size` with `SizeFunction`,
+`SizeRefineOptions` and `SizeRefineReport`,
+`triangulate/optimize.hpp` holds `optimize` with `OptimizeOptions` and `OptimizeReport`,
+`triangulate/refine_graded.hpp` holds `refine_graded` with `GradedOptions` and `GradedReport`,
+`triangulate/refine_uniform.hpp` holds `refine_uniform`, `parallelogram_defect`
+and `exceptional_area`, and `triangulate/remove_spikes.hpp` holds `find_spikes` and
+`remove_spikes` with `SpikeReport`.

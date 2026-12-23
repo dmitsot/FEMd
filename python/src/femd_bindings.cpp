@@ -17,6 +17,7 @@
 
 #include "femd/femd.hpp"
 #include "femd/krylov/adapters.hpp"
+#include "femd/tensor/tensor_space.hpp"
 #include <complex>
 #include <functional>
 #ifdef _OPENMP
@@ -188,6 +189,18 @@ using CVec = nb::ndarray<std::complex<double>, nb::numpy, nb::shape<-1>, nb::c_c
 using CArr = nb::ndarray<const std::complex<double>, nb::shape<-1>, nb::c_contig>;
 using KOp  = std::function<void(const std::vector<double> &, std::vector<double> &)>;
 
+/// A Python function of two arrays, the coordinates of many points, as a SizeFunction.
+static SizeFunction size_function(nb::callable h)
+{
+    return [h](const std::vector<Point> &p, std::vector<double> &v) {
+        std::vector<double> x(p.size()), y(p.size());
+        for (std::size_t i = 0; i < p.size(); ++i) { x[i] = p[i].x; y[i] = p[i].y; }
+        nb::object r = h(to_np(std::move(x)), to_np(std::move(y)));
+        auto a = nb::cast<nb::ndarray<const double, nb::shape<-1>, nb::c_contig>>(r);
+        v.assign(a.data(), a.data() + a.shape(0));
+    };
+}
+
 static CVec to_np(const std::vector<std::complex<double>> &v)
 {
     auto *p = new std::complex<double>[v.size()];
@@ -315,6 +328,8 @@ NB_MODULE(_femd, m)
         .def_prop_ro("nelem", &Mesh1D::nelem)
         .def_prop_ro("a", &Mesh1D::a).def_prop_ro("b", &Mesh1D::b)
         .def_prop_ro("is_uniform", [](const Mesh1D &m_) { return m_.is_uniform(); })
+        .def_prop_ro("is_uniform_to_rounding", [](const Mesh1D &m_) { return m_.is_uniform_to_rounding(); },
+                     "Whether every vertex is a + i (b - a)/n to rounding; the basis tables then use one cell size and cell-local coordinates.")
         .def("vertices", [](const Mesh1D &m_) { return to_np(m_.vertices()); })
         .def("h", [](const Mesh1D &m_, int e) { return m_.h(e); }, "e"_a)
         .def("element_of", &Mesh1D::element_of, "x"_a);
@@ -549,12 +564,168 @@ NB_MODULE(_femd, m)
           }, "mesh"_a, "triangles"_a, "min_angle"_a = 20.0, "max_edge"_a = 0.0, "max_area"_a = 0.0,
              "max_points"_a = 500000, "input_angle"_a = 180.0);
 
+    // Refinement of the part of the mesh that a polygon covers.  Same
+    // copy-on-return rule.  The report says what the polygon met, so that the
+    // wrapper can warn when it met nothing.
+    m.def("refine_local", [](const Mesh2D &src, const nb::ndarray<const double, nb::shape<-1, 2>, nb::c_contig> &p,
+                             double max_area, double max_edge, int levels, bool bisect, bool by_centroid,
+                             double min_angle, int max_points, bool exempt_corners) {
+              Mesh2D out = src;
+              LocalRefineOptions o;
+              o.exempt_corners = exempt_corners;
+              o.max_area = max_area; o.max_edge = max_edge; o.levels = levels;
+              o.bisect = bisect; o.by_centroid = by_centroid; o.min_angle = min_angle; o.max_points = max_points;
+              LocalRefineReport r;
+              refine_local(out, to_points(p), o, &r);
+              out.compact(/*points_too=*/false);
+              nb::dict rep;
+              rep["selected"]       = r.selected;
+              rep["passes"]         = r.passes;
+              rep["added"]          = r.added;
+              rep["segment_splits"] = r.segment_splits;
+              rep["split_markers"]  = r.split_markers;
+              rep["holes_inside"]   = r.holes_inside;
+              rep["hole_markers"]   = r.hole_markers;
+              rep["polygon_area"]   = r.polygon_area;
+              rep["covered_area"]   = r.covered_area;
+              rep["clipped"]        = r.clipped;
+              rep["min_angle"]      = r.min_angle;
+              rep["boundary_angle"] = r.boundary_angle;
+              if (exempt_corners) rep["sharp_corners"] = r.sharp_corners;
+              return nb::make_tuple(std::move(out), rep);
+          }, "mesh"_a, "polygon"_a, "max_area"_a = 0.0, "max_edge"_a = 0.0, "levels"_a = 0, "bisect"_a = false,
+             "by_centroid"_a = false, "min_angle"_a = -1.0, "max_points"_a = 500000, "exempt_corners"_a = false);
+
+    // Refinement to a size function.  h is called with two arrays, the coordinates
+    // of many points, and returns their sizes.
+    m.def("refine_to_size", [](const Mesh2D &src, nb::callable h, double grade, bool bisect, double min_angle,
+                               int max_points, bool exempt_corners) {
+              Mesh2D out = src;
+              SizeRefineOptions o;
+              o.grade = grade; o.bisect = bisect; o.min_angle = min_angle; o.max_points = max_points;
+              o.exempt_corners = exempt_corners;
+              SizeFunction f = size_function(h);
+              SizeRefineReport r;
+              refine_to_size(out, f, o, &r);
+              out.compact(/*points_too=*/false);
+              nb::dict rep;
+              rep["passes"]         = r.passes;
+              rep["added"]          = r.added;
+              rep["segment_splits"] = r.segment_splits;
+              rep["split_markers"]  = r.split_markers;
+              rep["h_min"]          = r.h_min;
+              rep["h_max"]          = r.h_max;
+              rep["graded"]         = r.graded;
+              rep["too_large"]      = r.too_large;
+              rep["min_angle"]      = r.min_angle;
+              rep["boundary_angle"] = r.boundary_angle;
+              if (exempt_corners) rep["sharp_corners"] = r.sharp_corners;
+              return nb::make_tuple(std::move(out), rep);
+          }, "mesh"_a, "h"_a, "grade"_a = 0.3, "bisect"_a = false, "min_angle"_a = -1.0, "max_points"_a = 500000,
+             "exempt_corners"_a = false);
+
+    // Optimal Delaunay triangulation: moves vertices and flips edges.  h may be None.
+    m.def("optimize", [](const Mesh2D &src, nb::object h, int passes, double tol, bool slide, double angle_floor, double grade) {
+              Mesh2D out = src;
+              OptimizeOptions o;
+              o.passes = passes; o.tol = tol; o.slide = slide; o.angle_floor = angle_floor; o.grade = grade;
+              OptimizeReport r;
+              optimize(out, h.is_none() ? SizeFunction() : size_function(nb::cast<nb::callable>(h)), o, &r);
+              nb::dict rep;
+              rep["passes"]        = r.passes;
+              rep["move"]          = r.move;
+              rep["converged"]     = r.converged;
+              rep["moved"]         = r.moved;
+              rep["sliding"]       = r.sliding;
+              rep["flips"]         = r.flips;
+              rep["energy_before"] = r.energy_before;
+              rep["energy_after"]  = r.energy_after;
+              rep["angle_before"]  = r.angle_before;
+              rep["angle_after"]   = r.angle_after;
+              return nb::make_tuple(std::move(out), rep);
+          }, "mesh"_a, "h"_a.none(), "passes"_a = 50, "tol"_a = 5e-3, "slide"_a = true, "angle_floor"_a = 30.0,
+             "grade"_a = 0.3);
+
+    // The spiky triangles in the sharp corners, and the mesh without them.
+    m.def("find_spikes", [](const Mesh2D &M, double min_angle, double max_removed) {
+              return to_np(std::move(find_spikes(M, min_angle, 0, max_removed).triangles));
+          }, "mesh"_a, "min_angle"_a = 20.0, "max_removed"_a = 0.05);
+    m.def("remove_spikes", [](const Mesh2D &M, double min_angle, int marker, double max_removed) {
+              SpikeReport r;
+              Mesh2D out = remove_spikes(M, min_angle, marker, max_removed, &r);
+              nb::list edges;                                       // in the numbering of the new mesh
+              for (const auto &e : r.new_edges) edges.append(nb::make_tuple(r.vertex_map[e[0]], r.vertex_map[e[1]]));
+              nb::dict rep;
+              rep["triangles"]    = to_np(std::move(r.triangles));
+              rep["tips"]         = to_np(std::move(r.tips));
+              rep["kept_corners"] = to_np(std::move(r.kept_corners));
+              rep["large_corners"] = to_np(std::move(r.large_corners));
+              rep["large_areas"]  = to_np(std::move(r.large_areas));
+              rep["new_edges"]    = edges;
+              rep["new_markers"]  = to_np(std::move(r.new_markers));
+              rep["removed_area"] = r.removed_area;
+              rep["total_area"]   = r.total_area;
+              rep["still_below"]  = r.still_below;
+              rep["vertex_map"]   = to_np(std::move(r.vertex_map));
+              return nb::make_tuple(std::move(out), rep);
+          }, "mesh"_a, "min_angle"_a = 20.0, "marker"_a = 0, "max_removed"_a = 0.05);
+
+    // Uniform red refinement of the whole mesh (a copy, as above), and the
+    // parallelogram defect of the interior edges.
+    m.def("refine_uniform", [](const Mesh2D &src, int levels, int max_points) {
+              Mesh2D out = src;
+              int n = refine_uniform(out, levels, max_points);
+              return nb::make_tuple(std::move(out), n);
+          }, "mesh"_a, "levels"_a = 1, "max_points"_a = 10000000);
+
+    // Red refinement with a smooth grading inside the coarse triangles.
+    m.def("refine_graded", [](const Mesh2D &src, int levels, bool blend, std::vector<int> corners,
+                              std::vector<double> powers, int max_points) {
+              Mesh2D out = src;
+              GradedOptions o;
+              o.levels = levels; o.blend = blend; o.corners = std::move(corners); o.powers = std::move(powers);
+              o.max_points = max_points;
+              GradedReport r;
+              refine_graded(out, o, &r);
+              nb::dict rep;
+              rep["added"]        = r.added;
+              rep["jump_before"]  = r.jump_before;
+              rep["jump_after"]   = r.jump_after;
+              rep["weight_ratio"] = r.weight_ratio;
+              rep["angle_before"] = r.angle_before;
+              rep["angle_after"]  = r.angle_after;
+              rep["split_first"]  = r.split_first;
+              return nb::make_tuple(std::move(out), rep);
+          }, "mesh"_a, "levels"_a = 1, "blend"_a = true, "corners"_a = std::vector<int>(),
+             "powers"_a = std::vector<double>(), "max_points"_a = 10000000);
+
+    nb::class_<ParallelogramDefect>(m, "ParallelogramDefect")
+        .def_prop_ro("edges", [](nb::object self) {
+                 const ParallelogramDefect &d = nb::cast<const ParallelogramDefect &>(self);
+                 return ArrI2(reinterpret_cast<const int *>(d.edges.data()), {d.edges.size(), 2}, self);
+             })
+        .def_prop_ro("triangles", [](nb::object self) {
+                 const ParallelogramDefect &d = nb::cast<const ParallelogramDefect &>(self);
+                 return ArrI2(reinterpret_cast<const int *>(d.triangles.data()), {d.triangles.size(), 2}, self);
+             })
+        .def_prop_ro("defect", [](nb::object self) {
+                 const ParallelogramDefect &d = nb::cast<const ParallelogramDefect &>(self);
+                 return nb::ndarray<nb::numpy, const double, nb::shape<-1>, nb::c_contig>(d.defect.data(), {d.defect.size()}, self);
+             })
+        .def_prop_ro("relative", [](nb::object self) {
+                 const ParallelogramDefect &d = nb::cast<const ParallelogramDefect &>(self);
+                 return nb::ndarray<nb::numpy, const double, nb::shape<-1>, nb::c_contig>(d.relative.data(), {d.relative.size()}, self);
+             });
+    m.def("parallelogram_defect", &parallelogram_defect, "mesh"_a);
+    m.def("exceptional_area", &exceptional_area, "mesh"_a, "defect"_a, "tol"_a);
+
     m.def("triangulate", [](const Domain &d, double min_angle, double max_edge, double max_area,
-                            int smooth_passes, int max_points, bool check, bool interior_vertex) {
+                            int smooth_passes, int max_points, bool check, bool interior_vertex,
+                            bool exempt_corners) {
               MeshOptions o;
               o.min_angle = min_angle; o.max_edge = max_edge; o.max_area = max_area;
               o.smooth_passes = smooth_passes; o.max_points = max_points; o.check = check;
-              o.interior_vertex = interior_vertex;
+              o.interior_vertex = interior_vertex; o.exempt_corners = exempt_corners;
               MeshReport r;
               Mesh2D mesh = triangulate(d, o, &r);
               nb::dict rep;
@@ -571,10 +742,11 @@ NB_MODULE(_femd, m)
               rep["corner_centres"]  = r.corner_centres;
               rep["boundary_only"]   = r.boundary_only;
               rep["two_boundary_edges"] = r.two_boundary_edges;
+              if (exempt_corners) { rep["sharp_corners"] = r.sharp_corners; rep["exempt_triangles"] = r.exempt_triangles; }
               return nb::make_tuple(std::move(mesh), rep);
           }, "domain"_a, "min_angle"_a = 20.0, "max_edge"_a = 0.0, "max_area"_a = 0.0,
              "smooth_passes"_a = 0, "max_points"_a = 500000, "check"_a = false,
-             "interior_vertex"_a = false);
+             "interior_vertex"_a = false, "exempt_corners"_a = false);
 
     // ---- boundary conditions ------------------------------------------------
     nb::class_<BoundaryCondition>(m, "BoundaryCondition")
@@ -584,6 +756,8 @@ NB_MODULE(_femd, m)
         .def_static("clamped", &BoundaryCondition::clamped)
         .def_static("robin", &BoundaryCondition::robin, "alpha"_a, "beta"_a)
         .def_static("derivative", &BoundaryCondition::derivative, "m"_a)
+        .def_static("even", &BoundaryCondition::even, "degree"_a, "u^(m) = 0 for the odd m below the degree: the even reflection of a spline.")
+        .def_static("odd", &BoundaryCondition::odd, "degree"_a, "u^(m) = 0 for the even m below the degree: the odd reflection of a spline.")
         .def_static("custom", [](std::vector<std::vector<std::pair<int, double>>> f) { return BoundaryCondition::custom(std::move(f)); }, "functionals"_a)
         .def_static("from_name", &BoundaryCondition::from_name, "name"_a)
         .def_prop_ro("name", [](const BoundaryCondition &b) { return b.name; })
@@ -1272,7 +1446,8 @@ NB_MODULE(_femd, m)
     nb::enum_<Solver>(m, "Solver")
         .value("Auto", Solver::Auto).value("Dense", Solver::Dense).value("Band", Solver::Band)
         .value("SymBand", Solver::SymBand).value("Cyclic", Solver::Cyclic).value("SymCyclic", Solver::SymCyclic)
-        .value("Circulant", Solver::Circulant).value("Diagonal", Solver::Diagonal);
+        .value("Circulant", Solver::Circulant).value("Diagonal", Solver::Diagonal)
+        .value("Sine", Solver::Sine).value("Cosine", Solver::Cosine);
     m.def("has_fftw", &has_fftw, "Whether this build links FFTW (needed for Solver.Circulant).");
     m.def("ddot", [](DArr x, DArr y) {
               if (x.shape(0) != y.shape(0))
@@ -1326,6 +1501,34 @@ NB_MODULE(_femd, m)
           "Measure bandwidth, symmetry, skew, circulant defect, block period and diagonal dominance.");
     m.def("first_column", [](const AssembledMatrix &K) { return to_np(detail::first_column(K)); }, "K"_a);
 
+    // ---- the stage systems of an implicit Runge-Kutta step in 1D (timestep/banded_stage_solver.hpp)
+    nb::class_<BandedStageSolver>(m, "BandedStageSolver",
+            "I (x) M - dt A (x) J for banded M and J, solved through the eigenvalues of the Butcher matrix A: one "
+            "banded LU with partial pivoting per distinct eigenvalue, real or complex, of the size and bandwidth of M.")
+        .def("__init__", [](BandedStageSolver *self, const AssembledMatrix &M, nb::handle J, DArr A, int s, double dt) {
+                if (s < 1 || A.shape(0) != static_cast<std::size_t>(s) * s) throw std::invalid_argument("BandedStageSolver: A must have s*s entries");
+                const AssembledMatrix *Jp = J.is_none() ? nullptr : nb::cast<const AssembledMatrix *>(J);
+                std::vector<double> Av(A.data(), A.data() + A.shape(0));
+                GilRelease g;
+                new (self) BandedStageSolver(M, Jp, Av, s, dt); },
+             "M"_a, "J"_a.none(), "A"_a, "s"_a, "dt"_a)
+        .def("solve", [](const BandedStageSolver &S, DArr r) {
+                if (r.shape(0) != static_cast<std::size_t>(S.size())) throw std::invalid_argument("BandedStageSolver.solve: length mismatch");
+                std::vector<double> d(static_cast<std::size_t>(S.size()));
+                { GilRelease g; S.solve(r.data(), d.data()); }
+                return to_np(std::move(d)); }, "r"_a, "d = (I (x) M - dt A (x) J)^{-1} r, the stages stacked.")
+        .def("refactor", [](BandedStageSolver &S, const AssembledMatrix &M, nb::handle J, double dt) {
+                const AssembledMatrix *Jp = J.is_none() ? nullptr : nb::cast<const AssembledMatrix *>(J);
+                GilRelease g;
+                return S.refactor(M, Jp, dt); }, "M"_a, "J"_a.none(), "dt"_a,
+             "New values in the same storage.  False (nothing changed) when the size differs or an entry lies outside the band.")
+        .def_prop_ro("factorizations", &BandedStageSolver::factorizations)
+        .def_prop_ro("kinds", &BandedStageSolver::kinds, "\"band\" or \"complex band\" for each distinct system.")
+        .def_prop_ro("half_bandwidth", &BandedStageSolver::half_bandwidth)
+        .def_prop_ro("folded", &BandedStageSolver::folded, "Whether the unknowns are numbered 0, n-1, 1, n-2, ... (periodic corners).")
+        .def_prop_ro("stages", &BandedStageSolver::stages)
+        .def_prop_ro("size", &BandedStageSolver::size);
+
     nb::class_<LinearSolver>(m, "LinearSolver")
         .def(nb::init<const AssembledMatrix &, bool, Solver>(), "K"_a, "periodic"_a, "solver"_a = Solver::Auto,
              nb::call_guard<GilRelease>())
@@ -1334,7 +1537,238 @@ NB_MODULE(_femd, m)
         .def_prop_ro("pivoted", &LinearSolver::pivoted,
                      "True when Auto fell back to a banded LU with partial pivoting (an indefinite matrix, or a pivot-free LU that broke down or, with periodic corners, failed its accuracy check).")
         .def("solve", [](const LinearSolver &s, DArr b)
-             { std::vector<double> bv = to_vec(b), x; { GilRelease release; x = s.solve(bv); } return to_np(std::move(x)); }, "b"_a);
+             { std::vector<double> bv = to_vec(b), x; { GilRelease release; x = s.solve(bv); } return to_np(std::move(x)); }, "b"_a)
+        .def("solve_many", [](const LinearSolver &s, nb::ndarray<const double, nb::shape<-1, -1>, nb::c_contig> B)
+             {
+                 if (static_cast<int>(B.shape(0)) != s.size()) throw std::invalid_argument("LinearSolver.solve_many: B needs n rows");
+                 const std::size_t n = B.shape(0), k = B.shape(1);
+                 double *X = new double[n * k ? n * k : 1];
+                 nb::capsule owner(X, [](void *q) noexcept { delete[] static_cast<double *>(q); });
+                 { GilRelease release; s.solve_columns(B.data(), X, static_cast<int>(k)); }
+                 return nb::ndarray<double, nb::numpy, nb::shape<-1, -1>, nb::c_contig>(X, {n, k}, owner);
+             }, "B"_a,
+             "X = K^{-1} B for the columns of the n x k array B, in parallel over the columns when the backend "
+             "allows it (reentrant); each column has the bits of solve().")
+        .def_prop_ro("reentrant", &LinearSolver::reentrant,
+                     "Whether solves may run on several threads at once (every backend but the circulant one).")
+        .def_prop_rw("refine",
+             [](const LinearSolver &s) { return s.trig() ? s.trig()->refine() : 0; },
+             [](LinearSolver &s, int steps)
+             {
+                 if (!s.trig()) throw std::invalid_argument("LinearSolver: refine belongs to the sine and cosine backends");
+                 s.trig()->set_refine(steps);
+             },
+             "Steps of iterative refinement per solve of the sine and cosine backends (0 for the others).")
+        .def("trig_info", [](const LinearSolver &s) -> nb::object
+             {
+                 const ToeplitzTrigSolver *t = s.trig();
+                 if (!t) return nb::none();
+                 nb::dict d;
+                 d["kind"] = (t->kind() == ToeplitzTrigSolver::Kind::Sine) ? "sine" : "cosine";
+                 d["bandwidth"] = t->bandwidth();
+                 d["corners"] = nb::make_tuple(t->corner_left(), t->corner_right());
+                 d["toeplitz_defect"] = t->toeplitz_defect();
+                 d["backward_error"] = t->backward_error();
+                 d["refine"] = t->refine();
+                 d["stencil"] = to_np(std::vector<double>(t->stencil()));
+                 d["eigenvalues"] = to_np(std::vector<double>(t->eigenvalues()));
+                 return d;
+             },
+             "What the sine or cosine backend measured (None for the other backends): the stencil, the eigenvalues of "
+             "the transform part, the sizes of the two end blocks, the Toeplitz defect of the interior, the backward "
+             "error of a test solve and the refinement steps in use.");
+
+    m.def("repeated_cells", [](nb::object on) -> bool
+          {
+              const bool was = detail::repeated_cells_enabled();
+              if (!on.is_none()) detail::repeated_cells_enabled() = nb::cast<bool>(on);
+              return was;
+          }, "on"_a = nb::none(),
+          "Whether matrix assembly on a uniform mesh adds one recorded row to the repeated rows instead of "
+          "integrating over every cell (default True; the result is the same to the last bit).  Returns the "
+          "previous setting; with an argument, sets it.  A switch for the tests.");
+
+    m.def("repeated_cells_count", []() { return detail::repeated_cells_count(); },
+          "How many matrix terms were assembled through the repeated-cell path so far (for the tests).");
+
+    // ---- tensor products of 1D spaces (EXPERIMENTAL) ---------------------------------------------
+    {
+        auto need = [](const DArr &a, std::size_t n, const char *what) {
+            if (a.shape(0) != n) throw std::invalid_argument(std::string(what) + ": expected " + std::to_string(n) + " values, got " + std::to_string(a.shape(0)));
+        };
+        nb::class_<TensorSpace>(m, "TensorSpace",
+                "The tensor product of two 1D spaces on a rectangle (tensor/tensor_space.hpp).  Arrays of unknowns are "
+                "[i * ny + j], arrays at the quadrature points [gx * nqy + gy].")
+            .def(nb::init<const FunctionSpace &, const FunctionSpace &, int, int, int>(), "Vx"_a, "Vy"_a, "nqx"_a = 0, "nqy"_a = 0,
+                 "nder"_a = 1, nb::keep_alive<1, 2>(), nb::keep_alive<1, 3>())
+            .def_prop_ro("nx", &TensorSpace::nx).def_prop_ro("ny", &TensorSpace::ny).def_prop_ro("dim", &TensorSpace::dim)
+            .def_prop_ro("nqx", &TensorSpace::nqx).def_prop_ro("nqy", &TensorSpace::nqy).def_prop_ro("nder", &TensorSpace::nder)
+            .def("points", [](const TensorSpace &W, int axis) { return to_np(W.points(axis)); }, "axis"_a)
+            .def("weights", [](const TensorSpace &W, int axis) { return to_np(W.weights(axis)); }, "axis"_a)
+            .def("matrix", &TensorSpace::matrix, "axis"_a, "a"_a, "b"_a)
+            .def("reflection_line", [](const TensorSpace &W, int axis) {
+                    std::string why;
+                    const KroneckerLine l = W.reflection_line(axis, &why);
+                    return nb::make_tuple(std::vector<int>{l.ncells, l.degree, l.ends, l.centered}, l.left, l.right, why);
+                 }, "axis"_a, "A direction as a spline space with reflection end conditions: ([ncells, 1, ends, centered], left block, "
+                 "right block, why not).  ends = 0 when it is not one.")
+            .def("values", [need](const TensorSpace &W, DArr U, int ax, int ay) {
+                    need(U, static_cast<std::size_t>(W.dim()), "TensorSpace.values");
+                    std::vector<double> E(static_cast<std::size_t>(W.nqx()) * W.nqy());
+                    { GilRelease g; W.values(U.data(), ax, ay, E.data()); }
+                    return to_np(std::move(E));
+                 }, "U"_a, "ax"_a = 0, "ay"_a = 0)
+            .def("load", [need](const TensorSpace &W, DArr F, int ax, int ay) {
+                    need(F, static_cast<std::size_t>(W.nqx()) * W.nqy(), "TensorSpace.load");
+                    std::vector<double> b(static_cast<std::size_t>(W.dim()));
+                    { GilRelease g; W.load(F.data(), ax, ay, b.data()); }
+                    return to_np(std::move(b));
+                 }, "F"_a, "ax"_a = 0, "ay"_a = 0)
+            .def("integrate", [need](const TensorSpace &W, DArr F) {
+                    need(F, static_cast<std::size_t>(W.nqx()) * W.nqy(), "TensorSpace.integrate");
+                    return W.integrate(F.data());
+                 }, "F"_a)
+            .def("evaluate", [need](const TensorSpace &W, DArr U, DArr xs, DArr ys, int ax, int ay) {
+                    need(U, static_cast<std::size_t>(W.dim()), "TensorSpace.evaluate");
+                    const std::vector<double> x = to_vec(xs), y = to_vec(ys);
+                    std::vector<double> out(x.size() * y.size());
+                    W.evaluate(U.data(), x, y, ax, ay, out.data());
+                    return to_np(std::move(out));
+                 }, "U"_a, "xs"_a, "ys"_a, "ax"_a = 0, "ay"_a = 0);
+
+        nb::class_<KroneckerOperator>(m, "KroneckerOperator", "sum_t c_t Ax_t (x) Ay_t from 1D assembled matrices.")
+            .def(nb::init<int, int>(), "nx"_a, "ny"_a)
+            .def("add", &KroneckerOperator::add, "c"_a, "Ax"_a, "Ay"_a)
+            .def_prop_ro("nx", &KroneckerOperator::nx).def_prop_ro("ny", &KroneckerOperator::ny)
+            .def_prop_ro("nterms", [](const KroneckerOperator &A) { return A.terms().size(); })
+            .def("apply", [need](const KroneckerOperator &A, DArr u) {
+                    need(u, static_cast<std::size_t>(A.dim()), "KroneckerOperator.apply");
+                    std::vector<double> out(static_cast<std::size_t>(A.dim()));
+                    { GilRelease g; A.apply(u.data(), out.data()); }
+                    return to_np(std::move(out));
+                 }, "u"_a);
+
+        nb::class_<KroneckerSolver>(m, "KroneckerSolver",
+                "Solver of a KroneckerOperator: 'product' (one term, 1D solves in each direction), 'direct' (exact: each "
+                "direction reduced by transforms or by a dense eigenproblem, or one of them kept with banded solves), 'transform' "
+                "(conjugate gradients with the sine and cosine transform preconditioner) or 'gmres' (nonsymmetric operators).")
+            .def("__init__", [](KroneckerSolver *self, const KroneckerOperator &A, const std::string &method, int algebra_x, int algebra_y,
+                                bool periodic_x, bool periodic_y, double tol, int max_iter, std::vector<int> line_x, std::vector<int> line_y,
+                                std::vector<double> left_x, std::vector<double> right_x, std::vector<double> left_y, std::vector<double> right_y,
+                                const std::string &mode_x, const std::string &mode_y, int dense_limit) {
+                    const KroneckerSolver::Method mth = method == "auto" ? KroneckerSolver::Method::Auto
+                        : method == "product" ? KroneckerSolver::Method::Product
+                        : method == "transform" ? KroneckerSolver::Method::Transform
+                        : method == "direct" ? KroneckerSolver::Method::Direct
+                        : method == "gmres" ? KroneckerSolver::Method::Gmres
+                        : throw std::invalid_argument("KroneckerSolver: method is 'auto', 'product', 'direct', 'transform' or 'gmres'");
+                    auto line = [](const std::vector<int> &v, std::vector<double> &left, std::vector<double> &right) {
+                        KroneckerSolver::Line l;
+                        if (v.size() >= 3) { l.ncells = v[0]; l.degree = v[1]; l.ends = v[2]; }
+                        if (v.size() >= 4) l.centered = v[3];
+                        l.left = std::move(left); l.right = std::move(right);
+                        return l;
+                    };
+                    auto mode = [](const std::string &s) {
+                        return s == "auto" ? LineMode::Auto : s == "transform" ? LineMode::Transform : s == "dense" ? LineMode::Dense
+                             : s == "banded" ? LineMode::Banded
+                             : throw std::invalid_argument("KroneckerSolver: a line is 'auto', 'transform', 'dense' or 'banded'");
+                    };
+                    if (algebra_x < 0 || algebra_x > 4 || algebra_y < 0 || algebra_y > 4)
+                        throw std::invalid_argument("KroneckerSolver: an algebra is 0 (sine), 1 (cosine), 2 (sine-cosine), 3 (cosine-sine) or 4 (Fourier)");
+                    KroneckerOptions opt;
+                    opt.mode_x = mode(mode_x); opt.mode_y = mode(mode_y);
+                    if (dense_limit >= 0) opt.dense_limit = dense_limit;
+                    new (self) KroneckerSolver(A, mth, static_cast<TrigAlgebra>(algebra_x), static_cast<TrigAlgebra>(algebra_y),
+                                               periodic_x, periodic_y, tol, max_iter, line(line_x, left_x, right_x), line(line_y, left_y, right_y), opt);
+                 }, "A"_a, "method"_a = "auto", "algebra_x"_a = 0, "algebra_y"_a = 0, "periodic_x"_a = false, "periodic_y"_a = false,
+                 "tol"_a = 1e-12, "max_iter"_a = 500, "line_x"_a = std::vector<int>(), "line_y"_a = std::vector<int>(),
+                 "left_x"_a = std::vector<double>(), "right_x"_a = std::vector<double>(), "left_y"_a = std::vector<double>(),
+                 "right_y"_a = std::vector<double>(), "mode_x"_a = "auto", "mode_y"_a = "auto", "dense_limit"_a = -1)
+            .def_prop_ro("method", [](const KroneckerSolver &S) {
+                    return std::string(S.method() == KroneckerSolver::Method::Product ? "product"
+                                       : S.method() == KroneckerSolver::Method::Direct ? "direct"
+                                       : S.method() == KroneckerSolver::Method::Gmres ? "gmres" : "transform"); })
+            .def_prop_ro("lines", [](const KroneckerSolver &S) {
+                    auto name = [](LineMode m) { return std::string(m == LineMode::Transform ? "transform" : m == LineMode::Dense ? "dense"
+                                                                    : m == LineMode::Banded ? "banded" : ""); };
+                    return nb::make_tuple(name(S.line_mode(0)), name(S.line_mode(1)));
+                 }, "What the direct method does in each direction: 'transform', 'dense' or 'banded' (empty for the other methods).")
+            .def_prop_ro("symmetric", &KroneckerSolver::symmetric)
+            .def_prop_ro("singular", &KroneckerSolver::singular)
+            .def("nullspace", [](const KroneckerSolver &S) { return to_np(std::vector<double>(S.nullspace())); })
+            .def_prop_ro("inconsistency", &KroneckerSolver::inconsistency)
+            .def("set_null_weight", [](KroneckerSolver &S, DArr w) { S.set_null_weight(to_vec(w)); }, "w"_a)
+            .def_prop_ro("direct_refusal", [](const KroneckerSolver &S) { return S.direct_refusal(); })
+            .def_prop_rw("refine", &KroneckerSolver::refine, &KroneckerSolver::set_refine)
+            .def_prop_ro("test_residual", &KroneckerSolver::test_residual)
+            .def_prop_ro("test_error", &KroneckerSolver::test_error)
+            .def("approximate_inverse", [](const KroneckerSolver &S, DArr r) {
+                    std::vector<double> z(r.shape(0));
+                    { GilRelease g; S.approximate_inverse(r.data(), z.data()); }
+                    return to_np(std::move(z));
+                 }, "r"_a)
+            .def_prop_ro("iterations", &KroneckerSolver::iterations)
+            .def_prop_ro("residual", &KroneckerSolver::residual)
+            .def_prop_ro("converged", &KroneckerSolver::converged)
+            .def_prop_rw("tol", &KroneckerSolver::tol, &KroneckerSolver::set_tol)
+            .def_prop_rw("max_iter", &KroneckerSolver::max_iter, &KroneckerSolver::set_max_iter)
+            .def("solve", [](KroneckerSolver &S, DArr b, DArr x0) {
+                    std::vector<double> rhs = to_vec(b), x = to_vec(x0);
+                    { GilRelease g; S.solve(rhs, x); }
+                    return to_np(std::move(x));
+                 }, "b"_a, "x0"_a)
+            .def("precondition", [](const KroneckerSolver &S, DArr r) {
+                    std::vector<double> z(r.shape(0));
+                    S.precondition(r.data(), z.data());
+                    return to_np(std::move(z));
+                 }, "r"_a);
+    }
+
+    {
+        nb::class_<QuadratureOperator>(m, "QuadratureOperator",
+                "sum_t int c_t D^(ax,ay) u D^(bx,by) v on a TensorSpace, with the coefficients at the quadrature points; no matrix.")
+            .def(nb::init<const TensorSpace &>(), "W"_a, nb::keep_alive<1, 2>())
+            .def("add", [](QuadratureOperator &A, DArr c, int ax, int ay, int bx, int by) { A.add(to_vec(c), ax, ay, bx, by); },
+                 "c"_a, "ax"_a, "ay"_a, "bx"_a, "by"_a)
+            .def_prop_ro("nterms", [](const QuadratureOperator &A) { return A.terms().size(); })
+            .def("apply", [](const QuadratureOperator &A, DArr u) {
+                    if (u.shape(0) != static_cast<std::size_t>(A.dim())) throw std::invalid_argument("QuadratureOperator.apply: wrong length");
+                    std::vector<double> out(static_cast<std::size_t>(A.dim()));
+                    { GilRelease g; A.apply(u.data(), out.data()); }
+                    return to_np(std::move(out));
+                 }, "u"_a);
+        nb::class_<QuadratureSolver>(m, "QuadratureSolver",
+                "Conjugate gradients for a QuadratureOperator, preconditioned by a KroneckerSolver.")
+            .def(nb::init<const QuadratureOperator &, const KroneckerSolver &, double, int>(), "A"_a, "P"_a, "tol"_a = 1e-12,
+                 "max_iter"_a = 500, nb::keep_alive<1, 2>(), nb::keep_alive<1, 3>())
+            .def_prop_ro("iterations", &QuadratureSolver::iterations)
+            .def_prop_ro("residual", &QuadratureSolver::residual)
+            .def_prop_ro("converged", &QuadratureSolver::converged)
+            .def_prop_rw("tol", &QuadratureSolver::tol, &QuadratureSolver::set_tol)
+            .def("solve", [](QuadratureSolver &S, DArr b, DArr x0) {
+                    std::vector<double> rhs = to_vec(b), x = to_vec(x0);
+                    { GilRelease g; S.solve(rhs, x); }
+                    return to_np(std::move(x));
+                 }, "b"_a, "x0"_a);
+    }
+
+    m.def("trig_transform", [](DArr x, const std::string &kind, bool fallback)
+          {
+              const Trig k = (kind == "dst1") ? Trig::DST1 : (kind == "dct2") ? Trig::DCT2 : (kind == "dct3") ? Trig::DCT3
+                           : (kind == "dct1") ? Trig::DCT1 : (kind == "dst2") ? Trig::DST2 : (kind == "dst3") ? Trig::DST3
+                           : (kind == "dst4") ? Trig::DST4 : (kind == "dct4") ? Trig::DCT4
+                           : (kind == "r2hc") ? Trig::R2HC : (kind == "hc2r") ? Trig::HC2R
+                           : throw std::invalid_argument("trig_transform: kind is 'dst1', 'dst2', 'dst3', 'dst4', 'dct1', 'dct2', "
+                                                         "'dct3', 'dct4', 'r2hc' or 'hc2r'");
+              std::vector<double> v = to_vec(x);
+              if (v.empty()) throw std::invalid_argument("trig_transform: empty array");
+              if (fallback) TrigTransform::apply_fallback(v.data(), static_cast<int>(v.size()), k);
+              else TrigTransform(static_cast<int>(v.size()), k).apply(v.data());
+              return to_np(std::move(v));
+          }, "x"_a, "kind"_a, "fallback"_a = false,
+          "The unnormalized DST-I, DCT-II or DCT-III of x (scipy.fft's dst type 1, dct types 2 and 3 with norm=None).  "
+          "fallback=True takes the path without FFTW.");
 
     // ---- the whole 1D form in C++ ------------------------------------------------------------
     {

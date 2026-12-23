@@ -13,9 +13,16 @@
 //  from the sum of the unconverged wanted Ritz vectors.  Not ARPACK's implicit restart, but
 //  with shift-invert the wanted values dominate and a few restarts do.
 //
+//  Vector work.  The orthogonalization is classical Gram-Schmidt done twice: the inner products
+//  of a pass do not depend on each other, so they are taken chunk by chunk in parallel (each one
+//  the ordered sum of femd::ddot), and the update v -= sum_k c_k q_k runs in parallel over the
+//  same chunks, the vectors in a fixed order.  Ritz vectors are formed only for the pairs that
+//  are kept.  The result has the same bits for any number of threads.
+//
 #ifndef FEMD_SOLVE_EIGEN_HPP
 #define FEMD_SOLVE_EIGEN_HPP
 
+#include "femd/util/omp.hpp"
 #include "femd/util/small_eig.hpp"
 #include <algorithm>
 #include <cmath>
@@ -73,24 +80,57 @@ inline ArnoldiResult arnoldi_largest(int n, const std::function<void(const std::
     std::vector<Pair> found;                           // the locked Ritz pairs
 
     auto Bapply = [&](const vec &x, vec &y) { if (haveB) bmat(x, y); else y = x; };
-    auto dot = [&](const vec &a, const vec &b) { double s = 0; for (int i = 0; i < n; ++i) s += a[i] * b[i]; return s; };
-    // orthogonalize v against the locked set and the basis vectors (B inner products through the B images), twice
+    const std::size_t un = static_cast<std::size_t>(n);
+    const bool par = n > FEMD_OMP_THRESHOLD;           // the loops over the entries of a vector
+    (void)par;                                         // unused without OpenMP
+    const std::size_t chunk = detail::reduce_chunk;    // the chunks of femd::ddot
+    const long nchunk = static_cast<long>((un + chunk - 1) / chunk);
+    auto dot = [&](const vec &a, const vec &b) { return ddot(a.data(), b.data(), un); };
+    // orthogonalize v against the locked set and the basis vectors (B inner products through the B
+    // images): classical Gram-Schmidt, twice.  coef[q] is femd::ddot(QB[q], v), bit for bit.
     std::vector<vec> V, W;                             // Arnoldi vectors and their B images
     std::vector<double> H;                             // (m + 1) x m, column-major
     auto h = [&](int i, int j) -> double & { return H[static_cast<std::size_t>(j) * (m + 1) + i]; };
+    std::vector<const double *> Q, QB;                 // the vectors to orthogonalize against, and their B images
+    std::vector<double> coef, part;
     auto orthogonalize = [&](vec &v, vec &bv, int jmax, bool record) {
-        for (int pass = 0; pass < 2; ++pass)
+        const int nl = static_cast<int>(locked.size()), nq = nl + jmax;
+        if (nq > 0)
         {
-            for (std::size_t l = 0; l < locked.size(); ++l)
+            Q.resize(static_cast<std::size_t>(nq)); QB.resize(static_cast<std::size_t>(nq));
+            coef.resize(static_cast<std::size_t>(nq));
+            part.resize(static_cast<std::size_t>(nq) * static_cast<std::size_t>(nchunk));
+            for (int l = 0; l < nl; ++l) { Q[l] = locked[l].data(); QB[l] = lockedB[l].data(); }
+            for (int j = 0; j < jmax; ++j) { Q[nl + j] = V[j].data(); QB[nl + j] = W[j].data(); }
+            double *vd = v.data();
+            for (int pass = 0; pass < 2; ++pass)
             {
-                const double c = dot(lockedB[l], v);
-                for (int i = 0; i < n; ++i) v[i] -= c * locked[l][i];
-            }
-            for (int j = 0; j < jmax; ++j)
-            {
-                const double c = dot(W[j], v);
-                if (record) h(j, jmax - 1) += c;
-                for (int i = 0; i < n; ++i) v[i] -= c * V[j][i];
+                FEMD_OMP_FOR_IF(par)
+                for (long c = 0; c < nchunk; ++c)
+                {
+                    const std::size_t lo = static_cast<std::size_t>(c) * chunk, hi = std::min(un, lo + chunk);
+                    for (int q = 0; q < nq; ++q)
+                        part[static_cast<std::size_t>(q) * nchunk + c] = detail::dot_chunk(QB[q], vd, lo, hi);
+                }
+                for (int q = 0; q < nq; ++q)
+                {
+                    double s = 0.0;
+                    const double *pq = part.data() + static_cast<std::size_t>(q) * nchunk;
+                    for (long c = 0; c < nchunk; ++c) s += pq[c];
+                    coef[q] = nchunk == 1 ? pq[0] : s;
+                }
+                if (record) for (int j = 0; j < jmax; ++j) h(j, jmax - 1) += coef[nl + j];
+                FEMD_OMP_FOR_IF(par)
+                for (long c = 0; c < nchunk; ++c)
+                {
+                    const std::size_t lo = static_cast<std::size_t>(c) * chunk, hi = std::min(un, lo + chunk);
+                    for (int q = 0; q < nq; ++q)
+                    {
+                        const double cq = coef[q];
+                        const double *qd = Q[q];
+                        for (std::size_t i = lo; i < hi; ++i) vd[i] -= cq * qd[i];
+                    }
+                }
             }
         }
         Bapply(v, bv);
@@ -107,8 +147,11 @@ inline ArnoldiResult arnoldi_largest(int n, const std::function<void(const std::
         if (wanted <= 0) break;
         const int steps = std::min(m, n - locked_n);
         if (steps < 1) { R.message = "the locked vectors span the space"; break; }
-        V.assign(static_cast<std::size_t>(steps) + 1, vec(static_cast<std::size_t>(n)));
-        W.assign(static_cast<std::size_t>(steps) + 1, vec(static_cast<std::size_t>(n)));
+        if (V.size() != static_cast<std::size_t>(steps) + 1)   // every vector is written before it is read
+        {
+            V.assign(static_cast<std::size_t>(steps) + 1, vec(un));
+            W.assign(static_cast<std::size_t>(steps) + 1, vec(un));
+        }
         H.assign(static_cast<std::size_t>(m + 1) * m, 0.0);
         // the first vector: start, B-normalized after orthogonalization against the locked set
         vec v = start, bv;
@@ -118,6 +161,7 @@ inline ArnoldiResult arnoldi_largest(int n, const std::function<void(const std::
             for (int i = 0; i < n; ++i) v[i] = std::sin(0.37 * i + 1.0 + restart);
             nv = orthogonalize(v, bv, 0, false);
         }
+        FEMD_OMP_FOR_IF(par)
         for (int i = 0; i < n; ++i) { V[0][i] = v[i] / nv; W[0][i] = bv[i] / nv; }
         int j = 0;
         bool breakdown = false;
@@ -128,7 +172,13 @@ inline ArnoldiResult arnoldi_largest(int n, const std::function<void(const std::
             const double nb = orthogonalize(v, bv, j + 1, true);
             h(j + 1, j) = nb;
             if (nb <= 1e-14 * (std::abs(h(j, j)) + 1.0)) { breakdown = true; ++j; break; }
-            if (j + 1 <= steps) for (int i = 0; i < n; ++i) { V[j + 1][i] = v[i] / nb; W[j + 1][i] = bv[i] / nb; }
+            if (j + 1 <= steps)
+            {
+                double *vn = V[j + 1].data(), *wn = W[j + 1].data();
+                const double *vs = v.data(), *bs = bv.data();
+                FEMD_OMP_FOR_IF(par)
+                for (int i = 0; i < n; ++i) { vn[i] = vs[i] / nb; wn[i] = bs[i] / nb; }
+            }
         }
         const int mj = j;                               // Arnoldi steps done
         // Ritz pairs of the leading mj x mj block
@@ -143,9 +193,29 @@ inline ArnoldiResult arnoldi_largest(int n, const std::function<void(const std::
         // the candidates: the pairs kept so far and the Ritz pairs of this space; the k of largest
         // magnitude are kept (a converged pair that falls out of the k is dropped again, so an exact
         // invariant direction of small magnitude, a kernel vector say, cannot take a slot for good)
-        struct Cand { cd theta; std::vector<cd> x; double res; int partner; bool conv; };
+        // x is formed later, for the chosen candidates only: column `ritz` of the eigenvectors of Hm,
+        // conjugated for the second of a complex pair (ritz < 0: a pair kept so far, which has its x)
+        struct Cand { cd theta; std::vector<cd> x; double res; int partner; bool conv; int ritz; bool conjugate; };
         std::vector<Cand> cands;
-        for (const Pair &P : found) cands.push_back({P.theta, P.x, P.res, -1, true});
+        for (Pair &P : found) cands.push_back({P.theta, std::move(P.x), P.res, -1, true, -1, false});
+        auto ritz_vector = [&](int r, bool conjugate) {
+            std::vector<cd> x(un, cd(0.0));
+            cd *xd = x.data();
+            FEMD_OMP_FOR_IF(par)
+            for (long b = 0; b < nchunk; ++b)
+            {
+                const std::size_t lo = static_cast<std::size_t>(b) * chunk, hi = std::min(un, lo + chunk);
+                for (int c = 0; c < mj; ++c)
+                {
+                    const cd y = E.T[static_cast<std::size_t>(c) * mj + r];
+                    if (y == cd(0.0)) continue;
+                    const double *vc = V[c].data();
+                    for (std::size_t i = lo; i < hi; ++i) xd[i] += y * vc[i];
+                }
+                if (conjugate) for (std::size_t i = lo; i < hi; ++i) xd[i] = std::conj(xd[i]);
+            }
+            return x;
+        };
         std::vector<char> seen(static_cast<std::size_t>(mj), 0);
         for (int idx = 0; idx < mj; ++idx)
         {
@@ -153,25 +223,16 @@ inline ArnoldiResult arnoldi_largest(int n, const std::function<void(const std::
             if (seen[r]) continue;
             seen[r] = 1;
             const cd theta = E.values[r];
-            std::vector<cd> x(static_cast<std::size_t>(n), cd(0.0));
-            for (int c = 0; c < mj; ++c)
-            {
-                const cd y = E.T[static_cast<std::size_t>(c) * mj + r];
-                if (y == cd(0.0)) continue;
-                for (int i = 0; i < n; ++i) x[i] += y * V[c][i];
-            }
             const double res = std::abs(hlast * E.T[static_cast<std::size_t>(mj - 1) * mj + r]) / std::max(std::abs(theta), 1e-300);
             int rp = -1;
             if (theta.imag() != 0.0)
                 for (int c = 0; c < mj; ++c) if (E.partner[c] == r || E.partner[r] == c) rp = c;
             const bool conv = res <= tol || breakdown;
-            cands.push_back({theta, x, res, rp >= 0 ? static_cast<int>(cands.size()) + 1 : -1, conv});
+            cands.push_back({theta, {}, res, rp >= 0 ? static_cast<int>(cands.size()) + 1 : -1, conv, r, false});
             if (rp >= 0)
             {
                 seen[rp] = 1;
-                std::vector<cd> xc(x.size());
-                for (int i = 0; i < n; ++i) xc[i] = std::conj(x[i]);
-                cands.push_back({std::conj(theta), xc, res, static_cast<int>(cands.size()) - 1, conv});
+                cands.push_back({std::conj(theta), {}, res, static_cast<int>(cands.size()) - 1, conv, r, true});
             }
         }
         std::vector<int> cord(cands.size());
@@ -193,10 +254,10 @@ inline ArnoldiResult arnoldi_largest(int n, const std::function<void(const std::
         for (std::size_t c = 0; c < cands.size(); ++c)
         {
             if (!chosen[c]) continue;
-            const Cand &C = cands[c];
+            Cand &C = cands[c];
+            if (C.ritz >= 0) C.x = ritz_vector(C.ritz, C.conjugate);
             if (C.conv)
             {
-                found.push_back({C.theta, C.x, C.res});
                 // its real and imaginary parts join the deflated set (the partner shares them)
                 const bool second_of_pair = C.partner >= 0 && C.partner < static_cast<int>(c);
                 if (!second_of_pair)
@@ -211,6 +272,7 @@ inline ArnoldiResult arnoldi_largest(int n, const std::function<void(const std::
                             locked.push_back(lv); lockedB.push_back(lb);
                         }
                     }
+                found.push_back({C.theta, std::move(C.x), C.res});
             }
             else
             {

@@ -11,6 +11,11 @@
 #include "femd/mesh/point_locator.hpp"
 #include "femd/triangulate/triangulate.hpp"
 #include "femd/triangulate/local_refine.hpp"
+#include "femd/triangulate/refine_to_size.hpp"
+#include "femd/triangulate/refine_uniform.hpp"
+#include "femd/triangulate/refine_graded.hpp"
+#include "femd/triangulate/remove_spikes.hpp"
+#include "femd/triangulate/optimize.hpp"
 #include "femd/triangulate/coarsen.hpp"
 #include "femd/quadrature/gauss_legendre.hpp"
 #include "femd/fe/constraint_operator.hpp"
@@ -64,4 +69,5 @@
 #include "femd/timestep/implicit_rk.hpp"
 #include "femd/timestep/ssp_rk.hpp"
 #include "femd/timestep/stage_solver.hpp"
+#include "femd/timestep/banded_stage_solver.hpp"
 #endif

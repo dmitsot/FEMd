@@ -34,6 +34,8 @@ public:
     {
         build_tables();
         apply_boundary_conditions(bc);
+        // one reference element: on a mesh that is uniform to rounding the tables differ only with the adaptation
+        if (this->mesh().is_uniform_to_rounding()) build_table_classes([](int, std::vector<double> &) {});
     }
 
     bool equispaced() const { return elem_.equispaced(); }
@@ -78,7 +80,7 @@ public:
         // ders_basis_funs for the splines).
         FEMD_NO_FP_CONTRACT
         const int p = degree(), nl = p + 1;
-        const double s = 2.0 / mesh().h(e);                 // d xi / dx
+        const double s = 2.0 / mesh().cell_size(e);         // d xi / dx; one size on a mesh uniform to rounding
         const std::vector<double> &nd = elem_.refnodes();
         double Lv[64];
         std::vector<double> Lbuf;
@@ -102,7 +104,7 @@ public:
                 for (int l = 0; l < nl; ++l)
                 {
                     double v = 0.0;
-                    for (int j = 0; j < nl; ++j) v += L[j] * Dm[static_cast<std::size_t>(j) * nl + l];
+                    for (int j = 0; j < nl; ++j) v += FEMD_PRODUCT(L[j], Dm[static_cast<std::size_t>(j) * nl + l]);
                     o[l] = v * scale;
                 }
             }
@@ -156,7 +158,7 @@ private:
                 for (int l = 0; l < nl; ++l)
                 {
                     double v = 0.0;
-                    for (int k = 0; k < nl; ++k) v += D[static_cast<std::size_t>(i) * nl + k] * A[static_cast<std::size_t>(k) * nl + l];
+                    for (int k = 0; k < nl; ++k) v += FEMD_PRODUCT(D[static_cast<std::size_t>(i) * nl + k], A[static_cast<std::size_t>(k) * nl + l]);
                     C[static_cast<std::size_t>(i) * nl + l] = v;
                 }
         }

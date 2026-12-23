@@ -407,6 +407,17 @@ public:
         for (const Term &t : terms_)
         {
             const PointSet &s = sets_[static_cast<std::size_t>(t.ps)];
+            if (s.kind == Cells && !t.P && t.inputs.empty() && !t.prog.needs_coordinates() && !t.prog.needs_normal() && !s.x.empty())
+            {
+                // a constant integrand: one value, not one for every node (the same value, since the
+                // program reads nothing that changes from node to node)
+                std::vector<double> cv(t.consts.size());
+                for (std::size_t k = 0; k < t.consts.size(); ++k) cv[k] = consts[static_cast<std::size_t>(t.consts[k])];
+                double c0 = 0.0;
+                t.prog.evaluate(1, s.x.data(), s.x.data(), nullptr, nullptr, std::vector<const double *>(), cv, &c0);
+                femd::assemble_matrix(*s.Q, t.a, t.b, Coefficient(c0), K);
+                continue;
+            }
             std::vector<double> c = coefficient(t, V, consts);
             if (s.kind == Cells)
             {

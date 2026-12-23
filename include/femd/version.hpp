@@ -11,10 +11,10 @@
 #ifndef FEMD_VERSION_HPP
 #define FEMD_VERSION_HPP
 
-#define FEMD_VERSION_MAJOR 0
-#define FEMD_VERSION_MINOR 9
+#define FEMD_VERSION_MAJOR 1
+#define FEMD_VERSION_MINOR 0
 #define FEMD_VERSION_PATCH 0
-#define FEMD_VERSION "0.9"
+#define FEMD_VERSION "1.0"
 
 namespace femd {
 inline constexpr const char* version = FEMD_VERSION;

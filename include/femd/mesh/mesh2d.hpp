@@ -795,6 +795,9 @@ public:
      * zero-area triangle; splitting a boundary segment at its midpoint is
      * exactly that case, and it happens on every second step of Ruppert
      * refinement.
+     *
+     * The edge may be given in either direction, also on the boundary, where
+     * only one triangle has it.
      */
     bool split_edge_at(int a, int b, int v)
     {
@@ -805,8 +808,9 @@ public:
         // orient t1 so that its edge reads (a,b)
         if (tri_[t1][(i1 + 1) % 3] != a)
         {
-            std::swap(t1, t2); std::swap(i1, i2);
-            if (t1 < 0 || tri_[t1][(i1 + 1) % 3] != a) return false;
+            if (t2 < 0) std::swap(a, b);                    // no other triangle: turn the edge
+            else { std::swap(t1, t2); std::swap(i1, i2); }
+            if (tri_[t1][(i1 + 1) % 3] != a) return false;
         }
         int p = tri_[t1][i1];
         int n_pa = nbr_[t1][(i1 + 2) % 3], i_pa = n_pa < 0 ? -1 : local_neighbour(n_pa, t1);

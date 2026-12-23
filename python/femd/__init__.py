@@ -25,7 +25,8 @@ from ._femd import Domain, orient2d, incircle
 __all__ = [
     "Mesh1D", "BoundaryCondition", "BCSpec", "QuadratureCache", "Solver", "LinearSolver", "RectMatrix", "block",
     "Mesh2D", "Domain", "triangulate", "circle", "orient2d", "incircle",
-    "split_triangles", "bisect_triangles", "refine_triangles",
+    "split_triangles", "bisect_triangles", "refine_triangles", "refine_local",
+    "refine_to_size", "refine_uniform", "refine_graded", "parallelogram_defect", "ParallelogramDefect", "find_spikes", "remove_spikes", "optimize",
     "smooth", "restore_delaunay", "remove_vertices", "mesh_from_arrays", "rectangle_mesh", "mapped_mesh",
     "SplineSpace", "LagrangeSpace", "DGSpace", "FunctionSpace", "ProductSpace",
     "has_fftw", "has_openmp", "set_num_threads", "get_num_threads", "omp_threshold", "Robin", "Derivative", "Matrix", "MatrixInfo", "assemble", "assemble_vector", "assemble_block_vector", "assemble_scalar",
@@ -75,6 +76,9 @@ from .forms import (TestFunction, TrialFunction, Function, ProductFunction, Test
                     transpose, sym, skew, tr, Identity, nabla_grad)
 from .spaces import (Robin, Derivative, SplineSpace, LagrangeSpace, DGSpace, FunctionSpace, ProductSpace,  # noqa: E402,F401
                      _SpaceMixin, _bcspec, _one_bc, _integer, _mesh, _space_of)
+from .tensor_forms import TensorFunction, TensorForm, TensorERK, write_vtr  # noqa: E402,F401  (EXPERIMENTAL)
+from .tensor import (TensorSpace, KroneckerOperator, KroneckerSolver,  # noqa: E402,F401  (EXPERIMENTAL)
+                     VariableOperator, VariableSolver)
 from .linalg import (LinearSolver, MatrixInfo, Matrix, RectMatrix, block, solve,  # noqa: E402
                      assemble, assemble_vector, assemble_block_vector, assemble_scalar)
 from .transfer import Transfer, mixed_mass  # noqa: E402
@@ -83,7 +87,9 @@ from .newton import newton, NewtonInfo, residual_function  # noqa: E402
 from .timestep import newton_system, IRK, SSPRK, ERK, RelaxInfo, butcher  # noqa: E402
 from .limiters import TVBLimiter, SlopeLimiter, limited_slope, VertexLimiter, minmod  # noqa: E402
 from .mesh2d import (Mesh2D, triangulate, circle, split_triangles, bisect_triangles, refine_triangles,  # noqa: E402
-                     remove_vertices, smooth, restore_delaunay, mesh_from_arrays, rectangle_mesh, mapped_mesh)
+                     refine_local, refine_to_size, refine_uniform, refine_graded, parallelogram_defect, ParallelogramDefect, find_spikes,
+                     remove_spikes, optimize, remove_vertices,
+                     smooth, restore_delaunay, mesh_from_arrays, rectangle_mesh, mapped_mesh)
 from .sparse import SparseMatrix, SparseSolver, Preconditioner  # noqa: E402
 from .spaces2d import LagrangeSpace2D, LagrangeSpaceQ, ProductSpace2D, VectorFunctionSpace  # noqa: E402
 from .quadmesh import QuadMesh, quad_mesh_from_arrays, quad_mesh_from_triangles, rectangle_quad_mesh, mapped_quad_mesh, quadrangulate  # noqa: E402

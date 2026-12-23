@@ -40,7 +40,7 @@ inline void band_apply_interior(int lo, int hi, const double *band, const double
         const double *row = band + static_cast<std::size_t>(i) * W;
         const double *xi = x + (i - P);
         double s = 0.0;
-        for (int j = 0; j < W; ++j) s += row[j] * xi[j];
+        for (int j = 0; j < W; ++j) s += FEMD_PRODUCT(row[j], xi[j]);
         y[i] = s;
     }
 }
@@ -126,7 +126,7 @@ struct AssembledMatrix {
             for (int i = 0; i < n; ++i) y[i] = row_dot(i, x);
         }
         // periodic corners: a handful of entries, scattered, so left serial
-        for (std::size_t k = 0; k < ov.size(); ++k) y[oi[k]] += ov[k] * x[oj[k]];
+        for (std::size_t k = 0; k < ov.size(); ++k) y[oi[k]] += FEMD_PRODUCT(ov[k], x[oj[k]]);
     }
 
     /// @brief y^T K x: the band rows times x, each multiplied by y[i], added in the ordered
@@ -147,7 +147,7 @@ struct AssembledMatrix {
         const int lo = (i - p < 0) ? -i : -p;
         const int hi = (i + p >= n) ? n - 1 - i : p;
         double s = 0.0;
-        for (int off = lo; off <= hi; ++off) s += row[off + p] * x[i + off];
+        for (int off = lo; off <= hi; ++off) s += FEMD_PRODUCT(row[off + p], x[i + off]);
         return s;
     }
 
@@ -386,6 +386,208 @@ inline void element_vector(const QuadratureCache &Q, const std::vector<double> &
 }
 } // namespace detail
 
+namespace detail {
+
+/// Whether assemble_matrix may take the repeated-cell path (a switch for the tests).
+inline bool &repeated_cells_enabled() { static bool on = true; return on; }
+/// How many times assemble_matrix took it (for the tests).
+inline long &repeated_cells_count() { static long n = 0; return n; }
+
+/// Element matrix as element_matrix(), with the coefficient at the nodes of the element (cq, nq
+/// values) or one constant.
+inline void element_matrix_local(const QuadratureCache &Q, const double *cq, double cconst, int e, int a, int b, double *Ke)
+{
+    const int nl = Q.nloc(e), nq = Q.nq();
+    for (int q = 0; q < nq; ++q)
+    {
+        const double s = Q.weight(e, q) * (cq ? cq[q] : cconst);
+        const double *ra = Q.basis_row(e, q, a);
+        const double *rb = Q.basis_row(e, q, b);
+        for (int ki = 0; ki < nl; ++ki)
+        {
+            const double sa = s * ra[ki];
+            double *row = Ke + static_cast<std::size_t>(ki) * nl;
+            for (int kj = 0; kj < nl; ++kj) row[kj] += sa * rb[kj];
+        }
+    }
+}
+
+/**
+ * @brief K_ij += integral c (D^a N_i)(D^b N_j) on a cache whose elements share tables, without the
+ *        quadrature over the repeated cells.  Returns false, with K untouched, when the structure
+ *        does not allow it; the caller then takes the element-by-element path.
+ *
+ * A run is a stretch of consecutive elements with the same tables, the same coefficient values
+ * and local functions numbered with a constant shift from one cell to the next: all its element
+ * matrices are one matrix.  A row all of whose elements lie in a run receives, in the
+ * element-by-element path, a fixed list of (column offset, value) contributions in a fixed
+ * order, the same for every such row of the run.  That list is recorded once, at the middle of
+ * the run, and added to each of these rows.  The elements at the ends of a run and outside the
+ * runs are scattered one by one, into the other rows only.
+ *
+ * Every entry of K receives the same numbers in the same order as in the element-by-element
+ * path, so the result is the same to the last bit, whatever K held before.
+ *
+ * @param cq  the coefficient at the nodes, [e*nq + q], or null for the constant cconst
+ */
+inline bool assemble_matrix_repeated(const QuadratureCache &Q, int a, int b, const double *cq, double cconst, AssembledMatrix &K)
+{
+    const int ne = Q.nelem(), nq = Q.nq(), n = K.n;
+    if (Q.table_slots() >= ne || ne < 2) return false;
+    auto same_coeff = [&](int e, int f) {
+        if (!cq) return true;
+        const double *x = cq + static_cast<std::size_t>(e) * nq, *y = cq + static_cast<std::size_t>(f) * nq;
+        for (int q = 0; q < nq; ++q) if (x[q] != y[q]) return false;
+        return true;
+    };
+    auto same_cell = [&](int e, int f) { return Q.table_slot(e) == Q.table_slot(f) && Q.nloc(e) == Q.nloc(f) && same_coeff(e, f); };
+    /// the shift of the local numbering from element e - 1 to e, or 0 when it is not one number
+    auto shift_of = [&](int e) {
+        const int nl = Q.nloc(e), s = Q.dof(e, 0) - Q.dof(e - 1, 0);
+        if (s < 1) return 0;
+        for (int k = 1; k < nl; ++k) if (Q.dof(e, k) - Q.dof(e - 1, k) != s) return 0;
+        return s;
+    };
+    // ---- the runs: [lo, hi], shift s, half-window W in elements -------------------------------
+    struct Run { int lo, hi, s, W; };
+    std::vector<Run> runs;
+    for (int lo = 0; lo < ne;)
+    {
+        int hi = lo, s = 0;
+        while (hi + 1 < ne && same_cell(hi + 1, lo))
+        {
+            const int sh = shift_of(hi + 1);
+            if (sh == 0 || (s != 0 && sh != s)) break;
+            s = sh;
+            ++hi;
+        }
+        if (hi > lo)
+        {
+            int dmin = Q.dof(lo, 0), dmax = dmin;
+            for (int k = 1; k < Q.nloc(lo); ++k) { dmin = std::min(dmin, Q.dof(lo, k)); dmax = std::max(dmax, Q.dof(lo, k)); }
+            const int spread = dmax - dmin;
+            const int W = spread / s + 2;               // a row of the run meets elements within W of its own
+            if (spread <= K.p && hi - lo + 1 >= 4 * W + 4) runs.push_back(Run{lo, hi, s, W});
+        }
+        lo = hi + 1;
+    }
+    if (runs.empty()) return false;
+    // inner elements of a run, [lo + 2W, hi - 2W], meet only rows whose elements all lie in the run
+    std::vector<int> edge, edge_run;                    // the other elements, in order, and their run or -1
+    {
+        std::size_t r = 0;
+        for (int e = 0; e < ne;)
+        {
+            while (r < runs.size() && runs[r].hi < e) ++r;
+            if (r < runs.size() && e >= runs[r].lo)
+            {
+                const int ilo = runs[r].lo + 2 * runs[r].W, ihi = runs[r].hi - 2 * runs[r].W;
+                if (e >= ilo && e <= ihi) { e = ihi + 1; continue; }
+                edge.push_back(e); edge_run.push_back(static_cast<int>(r));
+            }
+            else { edge.push_back(e); edge_run.push_back(-1); }
+            ++e;
+        }
+    }
+    // ---- element matrices of the edge elements (each run's first element among them) -------------
+    const std::size_t nlm = static_cast<std::size_t>(Q.nloc_max()), stride = nlm * nlm;
+    std::vector<double> Ke(edge.size() * stride, 0.0);
+    const long nedge = static_cast<long>(edge.size());
+    FEMD_OMP_FOR_IF(parallel_elements(static_cast<int>(nedge), nq))
+    for (long i = 0; i < nedge; ++i)
+        element_matrix_local(Q, cq ? cq + static_cast<std::size_t>(edge[i]) * nq : nullptr, cconst, edge[i], a, b, Ke.data() + static_cast<std::size_t>(i) * stride);
+    std::vector<const double *> run_Ke(runs.size(), nullptr);
+    for (long i = 0; i < nedge; ++i)
+        if (edge_run[i] >= 0 && edge[i] == runs[static_cast<std::size_t>(edge_run[i])].lo) run_Ke[static_cast<std::size_t>(edge_run[i])] = Ke.data() + static_cast<std::size_t>(i) * stride;
+    // ---- which rows the edge elements meet: none (-2), those of one run only (its index), mixed (-1)
+    std::vector<int> mark(static_cast<std::size_t>(n), -2);
+    for (long i = 0; i < nedge; ++i)
+        for (int k = 0; k < Q.nloc(edge[i]); ++k)
+        {
+            int &m = mark[static_cast<std::size_t>(Q.dof(edge[i], k))];
+            m = (m == -2 || m == edge_run[i]) ? edge_run[i] : -1;
+        }
+    // ---- per run and row type: the recorded contributions and the rows that take them ---------------
+    struct Rows { int r, row0, s, jlo, jhi; std::size_t first, count; };     // rows row0 + j s, j = jlo..jhi
+    std::vector<Rows> rows;
+    std::vector<int> off;
+    std::vector<double> val;
+    for (std::size_t r = 0; r < runs.size(); ++r)
+    {
+        const Run &R = runs[r];
+        const int eref = (R.lo + R.hi) / 2, nl = Q.nloc(eref), I0 = Q.dof(eref, 0);
+        for (int rho = 0; rho < R.s; ++rho)
+        {
+            const int Irow = I0 + rho;
+            Rows T{static_cast<int>(r), Irow, R.s, 0, -1, off.size(), 0};
+            int wmin = 0, wmax = 0;
+            bool any = false;
+            for (int e = eref - R.W; e <= eref + R.W; ++e)
+                for (int ki = 0; ki < nl; ++ki)
+                {
+                    if (Q.dof(e, ki) != Irow) continue;
+                    if (!any) { wmin = wmax = e - eref; any = true; }
+                    wmin = std::min(wmin, e - eref); wmax = std::max(wmax, e - eref);
+                    for (int kj = 0; kj < nl; ++kj)
+                    {
+                        const int d = Q.dof(e, kj) - Irow;
+                        if (d < -K.p || d > K.p) return false;
+                        off.push_back(d + K.p);
+                        val.push_back(run_Ke[r][static_cast<std::size_t>(ki) * nl + kj]);
+                    }
+                }
+            if (!any) continue;
+            T.count = off.size() - T.first;
+            T.jlo = R.lo - eref - wmin;                 // all its elements eref + j + [wmin, wmax] inside the run
+            T.jhi = R.hi - eref - wmax;
+            // a row an element of another run or of no run meets is not one of these: it must then
+            // lie outside the inner elements, which are not scattered
+            for (int j = T.jlo; j <= T.jhi; ++j)
+            {
+                const int I = Irow + j * R.s;
+                if (I < 0 || I >= n) return false;
+                const int m = mark[static_cast<std::size_t>(I)];
+                if (m == -2 || m == static_cast<int>(r)) continue;
+                const int elo = eref + j + wmin, ehi = eref + j + wmax;
+                if (ehi >= R.lo + 2 * R.W && elo <= R.hi - 2 * R.W) return false;
+            }
+            rows.push_back(T);
+        }
+    }
+    // ---- from here on K is written -----------------------------------------------------------------
+    const int w = K.w;
+    double *const band = K.band.data();
+    for (const Rows &T : rows)
+    {
+        const int *o = off.data() + T.first;
+        const double *v = val.data() + T.first;
+        const long cnt = static_cast<long>(T.count);
+        FEMD_OMP_FOR_IF(T.jhi - T.jlo > FEMD_OMP_THRESHOLD)
+        for (int j = T.jlo; j <= T.jhi; ++j)
+        {
+            const int I = T.row0 + j * T.s;
+            int &m = mark[static_cast<std::size_t>(I)];
+            if (!(m == -2 || m == T.r)) continue;        // met by other elements: scattered below
+            m = -3;                                      // done here
+            double *row = band + static_cast<std::size_t>(I) * w;
+            for (long t = 0; t < cnt; ++t) row[o[t]] += v[t];
+        }
+    }
+    for (long i = 0; i < nedge; ++i)
+    {
+        const int e = edge[i], nl = Q.nloc(e);
+        const double *Kl = (edge_run[i] >= 0) ? run_Ke[static_cast<std::size_t>(edge_run[i])] : Ke.data() + static_cast<std::size_t>(i) * stride;
+        for (int ki = 0; ki < nl; ++ki)
+        {
+            const int I = Q.dof(e, ki);
+            if (mark[static_cast<std::size_t>(I)] == -3) continue;
+            for (int kj = 0; kj < nl; ++kj) K.add(I, Q.dof(e, kj), Kl[static_cast<std::size_t>(ki) * nl + kj]);
+        }
+    }
+    return true;
+}
+} // namespace detail
+
 // ---- rank 0 ----------------------------------------------------------------
 inline double assemble_scalar(const QuadratureCache &Q, const Coefficient &c)
 {
@@ -415,7 +617,15 @@ inline void assemble_matrix(const QuadratureCache &Q, int a, int b, const Coeffi
 {
     if (a > Q.nder() || b > Q.nder()) throw std::invalid_argument("assemble_matrix: cache holds fewer derivatives than requested");
     if (a != b) K.symmetric = false;
-    std::vector<double> cq = c.at_quad(Q);
+    std::vector<double> cq;
+    if (detail::repeated_cells_enabled() && Q.table_slots() < Q.nelem())
+    {
+        // cells that share their tables and their coefficient values share their element matrix
+        if (!c.is_constant()) cq = c.at_quad(Q);
+        if (detail::assemble_matrix_repeated(Q, a, b, c.is_constant() ? nullptr : cq.data(), c.is_constant() ? c.constant() : 0.0, K))
+        { ++detail::repeated_cells_count(); return; }
+    }
+    if (cq.empty()) cq = c.at_quad(Q);
     const std::size_t nlm = static_cast<std::size_t>(Q.nloc_max());
     detail::by_elements(Q.nelem(), Q.nq(), nlm * nlm,
         [&](int e, double *Ke) { detail::element_matrix(Q, Q, cq, e, a, b, Ke); },

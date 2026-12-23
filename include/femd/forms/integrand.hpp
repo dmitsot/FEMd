@@ -166,7 +166,7 @@ private:
     static void cmul(double ar, double ai, double br, double bi, double &r, double &i)
     {
         FEMD_NO_FP_CONTRACT
-        r = ar * br - ai * bi; i = ar * bi + ai * br;
+        r = FEMD_PRODUCT(ar, br) - FEMD_PRODUCT(ai, bi); i = FEMD_PRODUCT(ar, bi) + FEMD_PRODUCT(ai, br);
     }
     /// a / b, NumPy's (Smith's) complex division
     static void cdiv(double ar, double ai, double br, double bi, double &r, double &i)
@@ -176,27 +176,27 @@ private:
         if (abr >= abi)
         {
             if (abr == 0.0 && abi == 0.0) { r = ar / abr; i = ai / abi; return; }
-            const double rat = bi / br, scl = 1.0 / (br + bi * rat);
-            r = (ar + ai * rat) * scl; i = (ai - ar * rat) * scl;
+            const double rat = bi / br, scl = 1.0 / (br + FEMD_PRODUCT(bi, rat));
+            r = (ar + FEMD_PRODUCT(ai, rat)) * scl; i = (ai - FEMD_PRODUCT(ar, rat)) * scl;
         }
         else
         {
-            const double rat = br / bi, scl = 1.0 / (bi + br * rat);
-            r = (ar * rat + ai) * scl; i = (ai * rat - ar) * scl;
+            const double rat = br / bi, scl = 1.0 / (bi + FEMD_PRODUCT(br, rat));
+            r = (FEMD_PRODUCT(ar, rat) + ai) * scl; i = (FEMD_PRODUCT(ai, rat) - ar) * scl;
         }
     }
     /// 1 / z, NumPy's reciprocal
     static void crecip(double a, double b, double &r, double &i)
     {
         FEMD_NO_FP_CONTRACT
-        if (std::abs(b) <= std::abs(a)) { const double t = b / a, d = a + b * t; r = 1.0 / d; i = -t / d; }
-        else { const double t = a / b, d = a * t + b; r = t / d; i = -1.0 / d; }
+        if (std::abs(b) <= std::abs(a)) { const double t = b / a, d = a + FEMD_PRODUCT(b, t); r = 1.0 / d; i = -t / d; }
+        else { const double t = a / b, d = FEMD_PRODUCT(a, t) + b; r = t / d; i = -1.0 / d; }
     }
     /// z**n for real n, NumPy's rules (fast paths, then npy_cpow)
     static void cpow(double a, double b, double n, double &r, double &i)
     {
         FEMD_NO_FP_CONTRACT
-        if (n == 2.0) { r = (a - b) * (a + b); i = a * b + b * a; return; }
+        if (n == 2.0) { r = (a - b) * (a + b); i = FEMD_PRODUCT(a, b) + FEMD_PRODUCT(b, a); return; }
         if (n == -1.0) { crecip(a, b, r, i); return; }
         if (n == 0.5) { const std::complex<double> s = std::sqrt(std::complex<double>(a, b)); r = s.real(); i = s.imag(); return; }
         if (n == 1.0) { r = a; i = b; return; }

@@ -59,6 +59,17 @@ public:
         return hmean_;
     }
 
+    /// @brief True when every vertex is a + i (b - a)/n to within a few rounding errors of the
+    ///        coordinates: the mesh np.linspace or uniform() gives.  The differences x_{e+1} - x_e
+    ///        of such a mesh are equal only to a relative n * epsilon, so the basis tables are then
+    ///        built with the single size (b - a)/n and in cell-local coordinates (cell_size(),
+    ///        SplineSpace::raw_eval_ref): every interior cell gets the same table to the last bit,
+    ///        and a constant-coefficient matrix the same row.
+    bool is_uniform_to_rounding() const { return snap_; }
+    /// @brief The cell size the basis tables and the quadrature weights use: (b - a)/n on a mesh
+    ///        that is uniform to rounding, h(e) otherwise.
+    double cell_size(int e) const { return snap_ ? hmean_ : h(e); }
+
     /**
      * @brief Element containing x.  x == b maps to the LAST element, and a
      *        point outside [a,b] by more than 1e-12*(b-a) throws.
@@ -96,10 +107,16 @@ private:
             dev = std::max(dev, std::abs(he - hmean_));
         }
         uniform_ = dev <= 1e-10 * hmean_;
+        // uniform to rounding: the vertices themselves, not their differences, against a + i h
+        const double scale = std::max(std::max(std::abs(a()), std::abs(b())), b() - a());
+        double off = 0.0;
+        for (int i = 0; i <= n; ++i) off = std::max(off, std::abs(x_[i] - (a() + i * hmean_)));
+        snap_ = off <= 8.0 * 2.220446049250313e-16 * scale;
+        if (snap_) uniform_ = true;             // such a mesh of 10^6 cells fails the 1e-10 test on its differences
     }
 
     std::vector<double> x_;
-    bool   uniform_ = false;
+    bool   uniform_ = false, snap_ = false;
     double hmean_ = 0.0, hmin_ = 0.0, hmax_ = 0.0;
 };
 

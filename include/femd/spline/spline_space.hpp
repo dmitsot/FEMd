@@ -14,6 +14,7 @@
 #include "femd/fe/function_space.hpp"
 #include "femd/spline/knot_vector.hpp"
 #include "femd/spline/bspline_basis.hpp"
+#include <cmath>
 #include <string>
 #include <map>
 #include <vector>
@@ -29,6 +30,7 @@ public:
           kv_(mesh, degree, bc.periodic ? KnotVector::Flavor::Periodic : KnotVector::Flavor::Open, continuity, continuity_at)
     {
         apply_boundary_conditions(bc);
+        build_local_tables();
         // the periodic identification B_{j+M} = B_j, j < p, needs at least p functions per period;
         // with fewer the space built is not periodic
         if (bc.periodic && dim() < degree)
@@ -44,6 +46,31 @@ public:
     void raw_eval(int e, double x, int nder, double *out) const override
     {
         ders_basis_funs(kv_.knots(), kv_.span(e), x, degree(), nder, out);
+    }
+
+    /**
+     * @brief Raw basis at the reference coordinate xi of element e.  On a mesh that is uniform to
+     *        rounding the knots are taken as whole numbers of cells counted from the left vertex of
+     *        the element, and x as (xi + 1)/2: the differences x - t_j the recurrence is made of
+     *        are then the same numbers in every cell with the same knot pattern, where in global
+     *        coordinates they carry an error eps |x| / h that differs from cell to cell.
+     *        Derivatives are scaled by powers of the single cell size (b - a)/n.
+     */
+    void raw_eval_ref(int e, double xi, int nder, double *out) const override
+    {
+        if (kpos_.empty()) { FunctionSpace::raw_eval_ref(e, xi, nder, out); return; }
+        const int p = degree(), nl = p + 1, sp = kv_.span(e);
+        thread_local std::vector<double> lk;                    // the cache is built in parallel
+        lk.resize(static_cast<std::size_t>(2 * p + 2));
+        for (int i = 0; i < 2 * p + 2; ++i) lk[i] = static_cast<double>(kpos_[sp - p + i] - e);
+        ders_basis_funs(lk, p, 0.5 * (xi + 1.0), p, nder, out);
+        const double hinv = 1.0 / mesh().cell_size(e);
+        double s = 1.0;
+        for (int m = 1; m <= nder; ++m)
+        {
+            s *= hinv;
+            for (int l = 0; l < nl; ++l) out[m * nl + l] *= s;
+        }
     }
 
     /// @brief Periodic: B_{j+M} is B_j shifted by one period, identify them for j < p.
@@ -75,6 +102,30 @@ public:
 
 private:
     KnotVector kv_;
+    std::vector<long long> kpos_;     // knot j as a number of cells from a (uniform-to-rounding meshes only)
+
+    /// On a mesh that is uniform to rounding: the knots as whole cell counts, and the classes of
+    /// elements that share their tables (same knot pattern, same adaptation).
+    void build_local_tables()
+    {
+        const Mesh1D &m = mesh();
+        if (!m.is_uniform_to_rounding()) return;
+        const std::vector<double> &t = kv_.knots();
+        const double a = m.a(), h = m.h();
+        std::vector<long long> pos(t.size());
+        for (std::size_t j = 0; j < t.size(); ++j)
+        {
+            const double r = (t[j] - a) / h;
+            pos[j] = std::llround(r);
+            if (std::abs(r - static_cast<double>(pos[j])) > 1e-6) return;     // not a vertex: keep the global evaluation
+        }
+        kpos_ = std::move(pos);
+        const int p = degree();
+        build_table_classes([&](int e, std::vector<double> &key) {
+            const int sp = kv_.span(e);
+            for (int i = 0; i < 2 * p + 2; ++i) key.push_back(static_cast<double>(kpos_[sp - p + i] - e));
+        });
+    }
 };
 
 } // namespace femd

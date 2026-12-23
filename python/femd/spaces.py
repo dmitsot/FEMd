@@ -91,6 +91,20 @@ def _one_bc(x) -> BoundaryCondition:
         return BoundaryCondition.from_name(x.lower())
     raise TypeError(f"cannot interpret boundary condition {x!r}")
 
+_REFLECTIONS = {"even": "even", "symmetric": "even", "odd": "odd", "antisymmetric": "odd"}
+
+
+def _reflections(bc, degree: int):
+    """Replace the names 'even' ('symmetric') and 'odd' ('antisymmetric') by the conditions of a spline of this degree."""
+    def one(x):
+        if isinstance(x, str) and x.lower() in _REFLECTIONS:
+            return getattr(BoundaryCondition, _REFLECTIONS[x.lower()])(int(degree))
+        return x
+    if isinstance(bc, (tuple, list)) and len(bc) == 2:
+        return (one(bc[0]), one(bc[1]))
+    return one(bc)
+
+
 def _bcspec(bc) -> BCSpec:
     """'free' | 'dirichlet' | 'neumann' | 'clamped' | 'periodic' | BoundaryCondition | (left, right)."""
     if isinstance(bc, BCSpec):
@@ -369,9 +383,15 @@ class _SpaceMixin:
 class SplineSpace(_SpaceMixin, _C.SplineSpace):
     """B-splines of `degree` on `grid`, C^{p-1} by default.
 
-    bc: "free" (default) | "dirichlet" | "neumann" | "clamped" | "periodic" |
+    bc: "free" (default) | "dirichlet" | "neumann" | "clamped" | "periodic" | "even" | "odd" |
         a BoundaryCondition | (left, right).  A named condition is BUILT INTO
         the basis; "free" builds in nothing and gives the natural condition.
+        "even" ("symmetric") and "odd" ("antisymmetric") are the reflection conditions: the derivatives of
+        odd order below the degree vanish at the end (u' = 0 for a cubic), or those of even order (u = 0,
+        u'' = 0 for a cubic).  They hold for a solution that continues across the end by reflection, as
+        at a wall, and they keep the optimal order for such a solution.  On a uniform mesh the matrices
+        of these spaces are diagonalized by sine and cosine transforms, so the tensor-product solvers
+        are direct (EXPERIMENTAL).
     continuity: global continuity k in [0, p-1] (default None, meaning p-1).
     continuity_at: {interior node index: k} overrides, k in [0, p-1].
     left, right: the data of the conditions built in at each end (as in V.lift), for instance
@@ -408,7 +428,7 @@ class SplineSpace(_SpaceMixin, _C.SplineSpace):
                 raise ValueError(f"SplineSpace: continuity_at node {j} is not an interior node "
                                  f"(interior nodes are 1..{mesh.nelem - 1})")
             cat[j] = check(k, f"_at[{j}]")
-        super().__init__(mesh, p, _bcspec(bc), -1 if continuity is None else continuity, cat)
+        super().__init__(mesh, p, _bcspec(_reflections(bc, p)), -1 if continuity is None else continuity, cat)
         self._grid = np.asarray(self.mesh.vertices())
         self._ctor = dict(degree=p, continuity=continuity, continuity_at=cat)
         k = p - 1 if continuity is None else continuity

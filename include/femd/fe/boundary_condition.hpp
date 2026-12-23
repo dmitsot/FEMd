@@ -50,6 +50,22 @@ struct BoundaryCondition {
     /// @brief u^{(m)} = 0
     static BoundaryCondition derivative(int m)
     { BoundaryCondition b; b.name = "derivative(" + std::to_string(m) + ")"; b.functionals = { {{m, 1.0}} }; return b; }
+    /// @brief The even reflection of a spline of degree p about the end: u^{(m)} = 0 for the odd m < p
+    ///        (a wall, for a quantity that is symmetric across it).  Degree 1: nothing.
+    static BoundaryCondition even(int p)
+    {
+        BoundaryCondition b; b.name = "even";
+        for (int m = 1; m < p; m += 2) b.functionals.push_back({{m, 1.0}});
+        return b;
+    }
+    /// @brief The odd reflection of a spline of degree p about the end: u^{(m)} = 0 for the even m < p
+    ///        (u = 0, u'' = 0, ...).
+    static BoundaryCondition odd(int p)
+    {
+        BoundaryCondition b; b.name = "odd";
+        for (int m = 0; m < p; m += 2) b.functionals.push_back({{m, 1.0}});
+        return b;
+    }
     static BoundaryCondition custom(std::vector<Functional> f)
     { BoundaryCondition b; b.name = "custom"; b.functionals = std::move(f); return b; }
 

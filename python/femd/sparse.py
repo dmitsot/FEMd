@@ -467,6 +467,24 @@ class SparseSolver:
             if into is not None or lift is not None:
                 raise TypeError("solve(): a complex right-hand side gives a complex array; into= and lift= need a real one")
             return self._solve_array(np.ascontiguousarray(bc.real)) + 1j * self._solve_array(np.ascontiguousarray(bc.imag))
+        if bc.ndim == 2:              # the columns of an (n, k) array: k right-hand sides, an (n, k) array back
+            if into is not None or lift is not None:
+                raise TypeError("solve(): several right-hand sides give an array; into= and lift= need one right-hand side")
+            B = np.ascontiguousarray(bc, dtype=np.float64)
+            if B.shape[0] != self.size:
+                raise ValueError(f"solve(): the right-hand sides need {self.size} rows, got an array of shape {B.shape}")
+            if B.shape[1] == 0:
+                return np.zeros_like(B)
+            if self.backend in ("cg", "gmres", "lgmres"):     # an iteration per column (self.info: the last one)
+                X = np.column_stack([np.asarray(self._solve_array(np.ascontiguousarray(B[:, j])), dtype=np.float64)
+                                     for j in range(B.shape[1])])
+            else:
+                X = np.asarray(self._solve_array(B), dtype=np.float64)
+            if getattr(self, "_check", True) and self.backend in ("cholesky", "ldlt", "lu", "superlu", "dense"):
+                if getattr(self, "_norm", None) is None:
+                    self._norm = float(self.A._K.norm1())
+                _check_solution(X.ravel(), B.ravel(), self._norm, "solve()")
+            return X
         bv = np.ascontiguousarray(bc, dtype=np.float64).reshape(-1)
         x = np.asarray(self._solve_array(bv), dtype=np.float64)
         if getattr(self, "_check", True) and self.backend in ("cholesky", "ldlt", "lu", "superlu", "dense"):

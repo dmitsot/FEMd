@@ -49,8 +49,8 @@ inline void ders_basis_funs(const std::vector<double> &U, int i, double u, int p
         {
             NDU(j, r) = right[r + 1] + left[j - r];          // knot difference, > 0 on a nonempty span
             double temp = NDU(r, j - 1) / NDU(j, r);
-            NDU(r, j) = saved + right[r + 1] * temp;
-            saved = left[j - r] * temp;
+            NDU(r, j) = saved + FEMD_PRODUCT(right[r + 1], temp);
+            saved = FEMD_PRODUCT(left[j - r], temp);
         }
         NDU(j, j) = saved;
     }
@@ -66,15 +66,15 @@ inline void ders_basis_funs(const std::vector<double> &U, int i, double u, int p
         {
             double d = 0.0;
             int rk = r - k, pk = p - k;
-            if (r >= k) { A(s2, 0) = A(s1, 0) / NDU(pk + 1, rk); d = A(s2, 0) * NDU(rk, pk); }
+            if (r >= k) { A(s2, 0) = A(s1, 0) / NDU(pk + 1, rk); d = FEMD_PRODUCT(A(s2, 0), NDU(rk, pk)); }
             int j1 = (rk >= -1) ? 1 : -rk;
             int j2 = (r - 1 <= pk) ? k - 1 : p - r;
             for (int j = j1; j <= j2; ++j)
             {
                 A(s2, j) = (A(s1, j) - A(s1, j - 1)) / NDU(pk + 1, rk + j);
-                d += A(s2, j) * NDU(rk + j, pk);
+                d += FEMD_PRODUCT(A(s2, j), NDU(rk + j, pk));
             }
-            if (r <= pk) { A(s2, k) = -A(s1, k - 1) / NDU(pk + 1, r); d += A(s2, k) * NDU(r, pk); }
+            if (r <= pk) { A(s2, k) = -A(s1, k - 1) / NDU(pk + 1, r); d += FEMD_PRODUCT(A(s2, k), NDU(r, pk)); }
             ders[k * P1 + r] = d;
             std::swap(s1, s2);
         }

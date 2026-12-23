@@ -143,6 +143,8 @@ public:
     void solve(const double *r, double *d) const
     {
         const int s = s_, n = n_;
+        const bool par = n > FEMD_OMP_THRESHOLD;                    // the loops over the unknowns of one stage
+        (void)par;                                                  // unused without OpenMP
         std::vector<cd> &Z = Z_, &W = W_;
         Z.assign(static_cast<std::size_t>(s) * n, cd(0.0));
         W.assign(static_cast<std::size_t>(s) * n, cd(0.0));
@@ -153,6 +155,7 @@ public:
                 if (t == cd(0.0)) continue;
                 const double *rj = r + static_cast<std::size_t>(j) * n;
                 cd *zk = Z.data() + static_cast<std::size_t>(k) * n;
+                FEMD_OMP_FOR_IF(par)
                 for (int i = 0; i < n; ++i) zk[i] += t * rj[i];
             }
         std::vector<double> &re = re_, &xr = xr_;
@@ -169,8 +172,10 @@ public:
                 // a real eigenvalue: its eigenvector is real and the pairs are conjugate, so conj(T) = T P
                 // with P the permutation swapping each pair, conj(T^{-1}) = P T^{-1}, and row k of T^{-1}
                 // is real.  Z_k is real up to round-off: one real solve, not one each for Re and Im.
+                FEMD_OMP_FOR_IF(par)
                 for (int i = 0; i < n; ++i) re[i] = zk[i].real();
                 S.apply(re.data(), xr.data());
+                FEMD_OMP_FOR_IF(par)
                 for (int i = 0; i < n; ++i) wk[i] = cd(xr[i], 0.0);
             }
         }
@@ -179,17 +184,20 @@ public:
             {
                 const cd *wp = W.data() + static_cast<std::size_t>(E_.partner[k]) * n;
                 cd *wk = W.data() + static_cast<std::size_t>(k) * n;
+                FEMD_OMP_FOR_IF(par)
                 for (int i = 0; i < n; ++i) wk[i] = std::conj(wp[i]);
             }
         for (int j = 0; j < s; ++j)                                 // D = Re(T W)
         {
             double *dj = d + static_cast<std::size_t>(j) * n;
+            FEMD_OMP_FOR_IF(par)
             for (int i = 0; i < n; ++i) dj[i] = 0.0;
             for (int k = 0; k < s; ++k)
             {
                 const cd t = E_.T[static_cast<std::size_t>(j) * s + k];
                 if (t == cd(0.0)) continue;
                 const cd *wk = W.data() + static_cast<std::size_t>(k) * n;
+                FEMD_OMP_FOR_IF(par)
                 for (int i = 0; i < n; ++i) dj[i] += (t * wk[i]).real();
             }
         }

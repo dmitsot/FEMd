@@ -47,7 +47,7 @@ inline Scalar field_sum_by_differences(const Scalar *c, const int *d, const doub
     for (int k = 0; k + 1 < n; ++k)
     {
         S += a[k];
-        s += (c[d[k]] - c[d[k + 1]]) * S;
+        s += FEMD_PRODUCT(c[d[k]] - c[d[k + 1]], S);
     }
     return s;
 }
@@ -94,6 +94,10 @@ public:
     {
         raw_eval(e, mesh().from_reference(e, xi), nder, out);
     }
+    /// @brief Elements with the same nonnegative class have the same adapted tables at every
+    ///        reference point, to the last bit, with their local functions in the same order: the
+    ///        quadrature cache tabulates one of them and copies.  -1: tabulate this element itself.
+    int table_class(int e) const { return tclass_.empty() ? -1 : tclass_[static_cast<std::size_t>(e)]; }
     /// @brief Representative coordinate of raw function i: the node (Lagrange) or Greville abscissa (splines).
     virtual double raw_coordinate(int i) const = 0;
     /// @brief Whether the raw local functions of every element sum to one (B-splines, the Lagrange
@@ -206,6 +210,39 @@ protected:
     {
         if (degree < min_degree)
             throw std::invalid_argument("FunctionSpace: degree must be >= " + std::to_string(min_degree));
+    }
+
+    /**
+     * @brief Group the elements into table classes: same family key (what the reference tables of
+     *        the family depend on besides xi, appended by family_key(e, key)), same number of local
+     *        functions and same adaptation.  Call after apply_boundary_conditions(), and only on a
+     *        mesh that is uniform to rounding, where the cell size is one number.
+     */
+    template <class KeyFn>
+    void build_table_classes(KeyFn family_key)
+    {
+        const int ne = nelem(), nl = raw_nloc();
+        tclass_.assign(static_cast<std::size_t>(ne), -1);
+        std::map<std::vector<double>, int> seen;
+        std::vector<double> key, last;
+        int last_id = -1;
+        for (int e = 0; e < ne; ++e)
+        {
+            key.clear();
+            key.push_back(nloc(e));
+            family_key(e, key);
+            for (int l = 0; l < nl; ++l)
+            {
+                const auto &am = adapt_[e][l];
+                key.push_back(static_cast<double>(am.size()));
+                for (const auto &kc : am) { key.push_back(kc.first); key.push_back(kc.second); }
+            }
+            if (last_id >= 0 && key == last) { tclass_[e] = last_id; continue; }
+            auto it = seen.find(key);
+            if (it == seen.end()) it = seen.emplace(key, static_cast<int>(seen.size())).first;
+            tclass_[e] = last_id = it->second;
+            last = key;
+        }
     }
 
     /**
@@ -330,6 +367,7 @@ private:
     std::vector<std::vector<std::vector<std::pair<int, double>>>> adapt_;  // e -> l -> (k, c)
     std::vector<char> pou_;                                                // e -> the adapted functions sum to one
     int uband_ = 0, nloc_max_ = 0;
+    std::vector<int> tclass_;                                              // e -> table class, empty: none
     mutable std::vector<double> raw_buf_;
 };
 

@@ -17,6 +17,7 @@
 #ifdef FEMD_HAVE_FFTW
 #include "femd/fft/circulant.hpp"
 #endif
+#include "femd/solve/trig_solver.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -31,7 +32,7 @@
 namespace femd {
 
 // New members go at the END: the Python binding exposes the values.
-enum class Solver { Auto, Dense, Band, SymBand, Cyclic, SymCyclic, Circulant, Diagonal };
+enum class Solver { Auto, Dense, Band, SymBand, Cyclic, SymCyclic, Circulant, Diagonal, Sine, Cosine };
 
 inline bool has_fftw()
 {
@@ -54,6 +55,8 @@ inline const char *solver_name(Solver s)
     case Solver::SymCyclic: return "SymCyclic";
     case Solver::Circulant: return "Circulant";
     case Solver::Diagonal: return "Diagonal";
+    case Solver::Sine: return "Sine";
+    case Solver::Cosine: return "Cosine";
     }
     return "?";
 }
@@ -504,6 +507,21 @@ struct CirculantSolver : SolverBase {
 };
 #endif
 
+/// The sine and cosine transform backends (solve/trig_solver.hpp): a matrix that is Toeplitz away
+/// from its ends, inverted by DST-I or DCT-II and a correction of small rank for the ends.
+struct TrigSolverImpl : SolverBase {
+    ToeplitzTrigSolver T;
+    TrigSolverImpl(const AssembledMatrix &S, ToeplitzTrigSolver::Kind kind) : T(S, kind) {}
+    void solve(matrix<double> &b, matrix<double> &x) override
+    {
+        const int n = T.size();
+        std::vector<double> bb(n), xx(n);
+        for (int i = 0; i < n; ++i) bb[i] = b(i + 1);
+        T.solve(bb.data(), xx.data());
+        for (int i = 0; i < n; ++i) x(i + 1) = xx[i];
+    }
+};
+
 /// The diagonal backend: x = b / diag(K).
 struct DiagonalSolver : SolverBase {
     std::vector<double> inv;
@@ -576,6 +594,9 @@ public:
             throw std::invalid_argument("LinearSolver: banded backend cannot hold the periodic corner entries");
         if (!K.symmetric && (s == Solver::SymBand || s == Solver::SymCyclic))
             throw std::invalid_argument("LinearSolver: symmetric backend requested for a nonsymmetric matrix");
+        if ((s == Solver::Sine || s == Solver::Cosine) && periodic && !K.ov.empty())
+            throw std::invalid_argument("LinearSolver: the sine and cosine backends need a non-periodic space; "
+                                        "a periodic matrix goes to the circulant (FFT) backend");
         if (s == Solver::Circulant)
         {
             if (!periodic) throw std::invalid_argument("LinearSolver: the circulant (FFT) backend needs a periodic space");
@@ -669,6 +690,8 @@ public:
 #endif
             break;
         case Solver::Diagonal:  impl_.reset(new detail::DiagonalSolver(K)); break;
+        case Solver::Sine:      impl_.reset(new detail::TrigSolverImpl(K, ToeplitzTrigSolver::Kind::Sine)); break;
+        case Solver::Cosine:    impl_.reset(new detail::TrigSolverImpl(K, ToeplitzTrigSolver::Kind::Cosine)); break;
         case Solver::Auto: break;   // unreachable
         }
     }
@@ -679,6 +702,14 @@ public:
     ///        or the pivot-free LU broke down); backend() then reports Band, or Cyclic for a matrix
     ///        with periodic corners (the folded periodic LU).
     bool pivoted() const { return pivoted_; }
+
+    /// @brief The transform solver behind the Sine and Cosine backends (its stencil, eigenvalues, end
+    ///        blocks, Toeplitz defect and refinement), or nullptr for every other backend.
+    ToeplitzTrigSolver *trig() const
+    {
+        auto *t = dynamic_cast<detail::TrigSolverImpl *>(impl_.get());
+        return t ? &t->T : nullptr;
+    }
 
     /// @brief Solve K x = b for a 0-based std::vector right-hand side.
     std::vector<double> solve(const std::vector<double> &b) const
@@ -692,13 +723,46 @@ public:
         return x;
     }
 
-    /// @brief Several right-hand sides, one factorization.
+    /// @brief Whether solve() may run on several threads at once.  The banded, cyclic, dense, diagonal
+    ///        and transform solves only read the factors and keep their work in local arrays.  The
+    ///        circulant backend owns one FFTW plan with its buffers, so it takes one solve at a time.
+    bool reentrant() const { return backend_ != Solver::Circulant; }
+
+    /// @brief Several right-hand sides, one factorization: in parallel over the right-hand sides when
+    ///        the backend is reentrant().  The first one is solved before the others start, since a
+    ///        backend given by name factors at its first solve.  Each solution has the bits of solve(b).
     std::vector<std::vector<double>> solve(const std::vector<std::vector<double>> &bs) const
     {
-        std::vector<std::vector<double>> xs;
-        xs.reserve(bs.size());
-        for (const auto &b : bs) xs.push_back(solve(b));
+        const long k = static_cast<long>(bs.size());
+        for (const auto &b : bs)
+            if (static_cast<int>(b.size()) != n_) throw std::invalid_argument("LinearSolver::solve: wrong right-hand side length");
+        std::vector<std::vector<double>> xs(bs.size());
+        if (k == 0) return xs;
+        xs[0] = solve(bs[0]);
+        const bool par = reentrant() && static_cast<long>(n_) * (k - 1) > FEMD_OMP_THRESHOLD;
+        (void)par;                                       // unused without OpenMP
+        FEMD_OMP_FOR_IF(par)
+        for (long c = 1; c < k; ++c) xs[static_cast<std::size_t>(c)] = solve(bs[static_cast<std::size_t>(c)]);
         return xs;
+    }
+
+    /// @brief X = K^{-1} B for k right-hand sides, the columns of the n x k row-major arrays B and X
+    ///        (which may be the same array), in parallel over the columns as above.
+    void solve_columns(const double *B, double *X, int k) const
+    {
+        if (k < 1) return;
+        const std::size_t uk = static_cast<std::size_t>(k);
+        auto column = [&](int c) {
+            matrix<double> b(n_), x(n_);
+            for (int i = 0; i < n_; ++i) b(i + 1) = B[static_cast<std::size_t>(i) * uk + c];
+            impl_->solve(b, x);
+            for (int i = 0; i < n_; ++i) X[static_cast<std::size_t>(i) * uk + c] = x(i + 1);
+        };
+        column(0);
+        const bool par = reentrant() && static_cast<long>(n_) * (k - 1) > FEMD_OMP_THRESHOLD;
+        (void)par;
+        FEMD_OMP_FOR_IF(par)
+        for (int c = 1; c < k; ++c) column(c);
     }
 
 private:

@@ -182,6 +182,31 @@ public:
     }
 
     /**
+     * @brief The vertices, numbered as emit() does, where two consecutive segments meet below `degrees`.
+     * @param inside only where that is the angle on the side of the region, not at a thin notch in it
+     */
+    std::vector<int> corners_below(double degrees, bool inside = false) const
+    {
+        std::vector<int> out;
+        int first = 0;
+        for (const auto &r : rings_)
+        {
+            const std::size_t n = r.pts.size();
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const Point &a = r.pts[(i + n - 1) % n], &b = r.pts[i], &c = r.pts[(i + 1) % n];
+                const double ux = a.x - b.x, uy = a.y - b.y, vx = c.x - b.x, vy = c.y - b.y;
+                // the rings are oriented with the region on their left
+                if (inside && vx * uy - vy * ux <= 0.0) continue;
+                if (std::atan2(std::abs(ux * vy - uy * vx), ux * vx + uy * vy) * 180.0 / 3.14159265358979323846 < degrees)
+                    out.push_back(first + static_cast<int>(i));
+            }
+            first += static_cast<int>(n);
+        }
+        return out;
+    }
+
+    /**
      * @brief Lay the rings down as points and segments of a fresh mesh.
      *
      * Vertex i of the mesh is vertex i of the concatenated rings, so the
